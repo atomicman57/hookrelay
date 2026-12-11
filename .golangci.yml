@@ -21,7 +21,7 @@ linters:
     rules:
       # Tests and the demo receiver build requests/servers deliberately.
       - path: _test\.go
-        linters: [gosec, noctx]
+        linters: [gosec, noctx, bodyclose] # httptest recorders have no body to close
       - path: cmd/fakereceiver/
         linters: [gosec]
 formatters:

@@ -1,0 +1,121 @@
+# CI per blueprint section 10. lint, test, openapi and docker run today.
+# e2e, kind and terraform are later milestones: present but disabled with `if: false`
+# until the engine loop (step 4), Kustomize manifests (step 11) and a validated
+# Terraform config (step 12) exist.
+#
+# Hardening TODO before the repo is public: pin every action to a commit SHA.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt -s
+        run: test -z "$(gofmt -s -l .)" || (gofmt -s -l . && exit 1)
+      - name: go vet
+        run: go vet ./...
+      - name: go mod tidy
+        run: go mod tidy -diff
+      - name: sqlc generated code is up to date
+        run: go tool sqlc diff
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.13.2
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # Testcontainers uses the runner's Docker daemon; DB tests run for real here.
+      - name: go test
+        run: go test -race -shuffle=on -count=1 ./...
+
+  openapi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Spectral lint
+        run: npx --yes @stoplight/spectral-cli@6 lint api/openapi.yaml --fail-severity=error
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: routes.go matches openapi.yaml
+        run: go test ./internal/httpapi -run TestRoutesMatchOpenAPI -count=1
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          load: true
+          tags: hookrelay:ci
+          build-args: VERSION=${{ github.sha }}
+      - name: Smoke --version
+        run: docker run --rm hookrelay:ci --version
+      - name: Trivy image scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: hookrelay:ci
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+
+  # --- later milestones (disabled) ---
+
+  e2e:
+    if: false # milestone 6/10: needs the engine loop (TODO(blessing)) and `make e2e` / `make chaos`
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make up && make e2e && make chaos
+
+  kind:
+    if: false # milestone 11: Kustomize base + kind overlay do not exist yet (deploy/k8s)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: helm/kind-action@v1
+      - run: kubectl apply -k deploy/k8s/overlays/kind
+
+  terraform:
+    if: false # milestone 12: infra/terraform is written but has never been validated
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false
+      - run: terraform validate

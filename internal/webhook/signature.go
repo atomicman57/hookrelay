@@ -69,7 +69,7 @@ func SignatureHeader(keys [][]byte, msgID string, ts time.Time, body []byte) str
 
 func mac(key []byte, msgID string, unix int64, body []byte) []byte {
 	h := hmac.New(sha256.New, key)
-	fmt.Fprintf(h, "%s.%d.", msgID, unix)
+	_, _ = fmt.Fprintf(h, "%s.%d.", msgID, unix) // hash.Hash.Write never fails
 	h.Write(body)
 	return h.Sum(nil)
 }
