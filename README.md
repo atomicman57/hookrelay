@@ -54,9 +54,11 @@ enough to read in an afternoon. **If you need this in production tomorrow, use R
 | Fake flaky receiver | Implemented (ok/500/429/slow/410/flaky, verifies signatures) | `cmd/fakereceiver` |
 | Dockerfile, compose, Makefile, CI | GitHub Actions on every PR: lint, test, OpenAPI, image build + Trivy scan, compose e2e + chaos | `deploy/`, `.github/workflows/ci.yml` |
 | Terraform (ECS Fargate, RDS, Secrets Manager, ALB) | Checked in CI (`fmt`, `init -backend=false`, `validate`, `tflint` with the AWS ruleset, `trivy config`); **never planned or applied** | `infra/terraform` |
-| Kustomize + kind, benchmarks, release workflow | Later milestones (blueprint steps 9–13) | – |
+| Kubernetes (Kustomize base + kind overlay) | Deployed to a throwaway kind cluster in CI on every PR: delivery smoke test and worker pod-kill with lease recovery, restricted Pod Security, NetworkPolicy. Never run on a real cluster | `deploy/k8s`, `scripts/kind-smoke.sh` |
+| Benchmarks, release workflow | Later milestones (blueprint steps 9–13) | – |
 
-There are no benchmark numbers in this repository yet, and nothing has been deployed.
+There are no benchmark numbers in this repository yet, and nothing has been deployed
+beyond the throwaway kind cluster in CI.
 
 ## Quickstart
 
@@ -74,6 +76,9 @@ make down
 
 `docker compose up --build` from the repo root uses the same stack: the root `compose.yaml` includes
 `deploy/compose.yaml`. `make up-obs` adds Jaeger, Prometheus and Grafana.
+
+Kubernetes: `make kind-test` deploys the Kustomize manifests to a temporary kind cluster and runs
+the smoke test (needs kind, kubectl, curl and jq). See [deploy/k8s](deploy/k8s/README.md).
 
 Try the API and inspect the receiver's signature-verified delivery counts:
 
@@ -123,7 +128,8 @@ internal/httpapi     NewServer(Deps) http.Handler, routes.go, middleware, handle
 internal/telemetry   slog with trace ids, OpenTelemetry setup, Prometheus metrics
 internal/testutil    Testcontainers harness: one container per package, one database per test
 api/openapi.yaml     API contract (a test keeps it in sync with routes.go)
-deploy/              Dockerfile, compose.yaml
+deploy/              Dockerfile, compose.yaml, k8s/ (Kustomize base + kind overlay)
+scripts/             compose e2e/chaos runner, kind smoke test
 observability/       Prometheus config, 3 alerts, Grafana dashboard
 infra/terraform/     ECS Fargate + RDS + Secrets Manager + ALB (validated, never applied)
 docs/                architecture, runbook, ADRs
