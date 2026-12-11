@@ -1,0 +1,5 @@
+# Convenience entry point so compose works from the repo root.
+# The real definition lives in deploy/compose.yaml (blueprint 7.2); the Makefile
+# targets (make up / down / logs) use that file directly.
+include:
+  - deploy/compose.yaml

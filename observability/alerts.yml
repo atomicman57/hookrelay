@@ -1,0 +1,22 @@
+# Three alerts, each answering one question (blueprint 8).
+groups:
+  - name: hookrelay
+    rules:
+      - alert: RelayQueueStalled
+        expr: max(relay_oldest_queued_age_seconds) > 60
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: Oldest due delivery has waited > 60s for 5m (workers down, stuck, or under-provisioned).
+      - alert: RelayDeadRateHigh
+        expr: sum(rate(relay_dead_total[15m])) > 0.1
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: Deliveries are going dead faster than 0.1/s (threshold is a starting guess; tune it).
+      - alert: RelayLeaseRecoveriesSpiking
+        expr: sum(increase(relay_lease_recoveries_total[10m])) > 10
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: The reaper is recovering many leases; workers are probably crashing mid-attempt.

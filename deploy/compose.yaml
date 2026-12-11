@@ -1,0 +1,104 @@
+# Local stack: Postgres, one-shot migrate, relay (api+worker), 2 extra workers,
+# and the flaky fake receiver. Observability (Jaeger, Prometheus, Grafana) sits
+# behind the "observability" profile: `make up-obs`.
+#
+# Every credential below is a LOCAL DEVELOPMENT placeholder, not a secret.
+name: hookrelay
+
+x-relay-env: &relay-env
+  RELAY_DATABASE_URL: postgres://relay:relay-local-dev@postgres:5432/relay?sslmode=disable
+  # base64("hookrelay-dev-only-not-a-secret!"): 32 bytes, dev only. Generate a real
+  # key with `openssl rand -base64 32` anywhere else.
+  RELAY_SECRETS_KEY: aG9va3JlbGF5LWRldi1vbmx5LW5vdC1hLXNlY3JldCE=
+  # The fake receiver is plain http on a private Docker network.
+  RELAY_ALLOW_INSECURE_TARGETS: "true"
+  RELAY_LOG_LEVEL: info
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+
+x-relay-build: &relay-build
+  context: ..
+  dockerfile: deploy/Dockerfile
+  args:
+    VERSION: ${VERSION:-dev}
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: relay
+      POSTGRES_PASSWORD: relay-local-dev
+      POSTGRES_DB: relay
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relay -d relay"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes: [pgdata:/var/lib/postgresql/data]
+
+  migrate:
+    image: hookrelay:${VERSION:-dev}
+    build: *relay-build
+    command: ["migrate", "up"]
+    environment: *relay-env
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  relay:
+    image: hookrelay:${VERSION:-dev}
+    command: ["serve", "-roles", "api,worker"]
+    environment:
+      <<: *relay-env
+      RELAY_WORKER_ID: relay-0
+    ports: ["8080:8080"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    stop_grace_period: 30s # >= RELAY_SOFT_STOP (20s) + lease release
+
+  worker:
+    image: hookrelay:${VERSION:-dev}
+    command: ["serve", "-roles", "worker"]
+    environment: *relay-env # RELAY_WORKER_ID defaults to hostname-pid, unique per replica
+    deploy:
+      replicas: 2
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    stop_grace_period: 30s
+
+  fakereceiver:
+    image: hookrelay:${VERSION:-dev}
+    entrypoint: ["/fakereceiver"]
+    command: ["-addr", ":9090"]
+    ports: ["9090:9090"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  jaeger:
+    profiles: [observability]
+    image: jaegertracing/all-in-one:1.62.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports: ["16686:16686", "4318:4318"]
+
+  prometheus:
+    profiles: [observability]
+    image: prom/prometheus:v3.0.1
+    volumes:
+      - ../observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../observability/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports: ["9091:9090"]
+
+  grafana:
+    profiles: [observability]
+    image: grafana/grafana:11.3.1
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ../observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../observability/grafana/relay.json:/var/lib/grafana/dashboards/relay.json:ro
+    ports: ["3000:3000"]
+
+volumes:
+  pgdata:
