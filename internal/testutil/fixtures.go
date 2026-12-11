@@ -1,7 +1,6 @@
 package testutil
 
 import (
-	"context"
 	"crypto/sha256"
 	"testing"
 
@@ -14,7 +13,7 @@ func Tenant(t testing.TB, pool *pgxpool.Pool, name, apiKey string) uuid.UUID {
 	t.Helper()
 	h := sha256.Sum256([]byte(apiKey))
 	var id uuid.UUID
-	if err := pool.QueryRow(context.Background(),
+	if err := pool.QueryRow(t.Context(),
 		`INSERT INTO tenants (name, api_key_hash) VALUES ($1, $2) RETURNING id`, name, h[:]).Scan(&id); err != nil {
 		t.Fatalf("insert tenant: %v", err)
 	}
@@ -28,7 +27,7 @@ func Endpoint(t testing.TB, pool *pgxpool.Pool, tenantID uuid.UUID, url string, 
 		eventTypes = []string{}
 	}
 	var id uuid.UUID
-	if err := pool.QueryRow(context.Background(),
+	if err := pool.QueryRow(t.Context(),
 		`INSERT INTO endpoints (tenant_id, url, event_types, secrets) VALUES ($1, $2, $3, $4) RETURNING id`,
 		tenantID, url, eventTypes, [][]byte{[]byte("test-secret")}).Scan(&id); err != nil {
 		t.Fatalf("insert endpoint: %v", err)
@@ -42,7 +41,7 @@ func Deliveries(t testing.TB, pool *pgxpool.Pool, n int) uuid.UUID {
 	t.Helper()
 	tenant := Tenant(t, pool, "tenant-"+randHex(4), "key-"+randHex(8))
 	ep := Endpoint(t, pool, tenant, "https://example.com/hook", nil)
-	ctx := context.Background()
+	ctx := t.Context()
 	if _, err := pool.Exec(ctx, `
 		WITH m AS (
 			INSERT INTO messages (tenant_id, event_type, payload, idempotency_key, request_hash)
@@ -59,7 +58,7 @@ func Deliveries(t testing.TB, pool *pgxpool.Pool, n int) uuid.UUID {
 // StateCounts returns count(*) per delivery state.
 func StateCounts(t testing.TB, pool *pgxpool.Pool) map[string]int {
 	t.Helper()
-	rows, err := pool.Query(context.Background(), `SELECT state::text, count(*) FROM deliveries GROUP BY state`)
+	rows, err := pool.Query(t.Context(), `SELECT state::text, count(*) FROM deliveries GROUP BY state`)
 	if err != nil {
 		t.Fatalf("state counts: %v", err)
 	}
