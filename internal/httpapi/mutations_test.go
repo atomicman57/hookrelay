@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/atomicman57/hookrelay/internal/store/db"
+	"github.com/atomicman57/hookrelay/internal/webhook"
 	"github.com/google/uuid"
 )
 
@@ -197,5 +198,33 @@ func TestRepeatedRotationsPreserveExpiryAndAtomicFailure(t *testing.T) {
 	stored, err := f.s.Q.GetEndpoint(t.Context(), db.GetEndpointParams{ID: ep.ID, TenantID: f.tenant})
 	if err != nil || stored.DisabledAt != nil {
 		t.Fatal("partial update escaped transaction")
+	}
+}
+
+func TestRotationNeverExceedsSenderSignatureLimit(t *testing.T) {
+	if maxActiveSigningSecrets != webhook.MaxSignatures {
+		t.Fatal("API and sender signing bounds differ")
+	}
+	f := newFixture(t, Deps{})
+	_, body := do(t, f.h, "POST", "/v1/endpoints", f.key, map[string]any{"url": "https://example.com"}, nil)
+	var ep endpointOut
+	if err := json.Unmarshal(body, &ep); err != nil {
+		t.Fatal(err)
+	}
+	path := "/v1/endpoints/" + ep.ID.String()
+	for range maxActiveSigningSecrets - 1 {
+		res, _ := do(t, f.h, "PATCH", path, f.key, map[string]any{"rotate_secret": true}, nil)
+		if res.StatusCode != http.StatusOK {
+			t.Fatal("rotation below limit failed")
+		}
+	}
+	res, body := do(t, f.h, "PATCH", path, f.key, map[string]any{"rotate_secret": true, "disabled": true}, nil)
+	if res.StatusCode != http.StatusConflict {
+		t.Fatalf("rotation limit returned %d", res.StatusCode)
+	}
+	assertResponseContract(t, "/v1/endpoints/{id}", "patch", http.StatusConflict, body)
+	stored, err := f.s.Q.GetEndpoint(t.Context(), db.GetEndpointParams{ID: ep.ID, TenantID: f.tenant})
+	if err != nil || stored.DisabledAt != nil {
+		t.Fatal("rejected rotation changed endpoint")
 	}
 }

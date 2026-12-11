@@ -11,6 +11,12 @@ import (
 	"github.com/google/uuid"
 )
 
+// Match the sender's bounded signature header. Refuse rotation rather than
+// prematurely expiring an old key or making all future sends permanent failures.
+const maxActiveSigningSecrets = 16
+
+var errRotationLimit = errors.New("too many unexpired signing secrets")
+
 func patchEndpoint(d Deps) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -42,6 +48,13 @@ func patchEndpoint(d Deps) http.Handler {
 				}
 			}
 			if in.RotateSecret != nil && *in.RotateSecret {
+				history, err := q.ActiveEndpointSecrets(ctx, id)
+				if err != nil {
+					return err
+				}
+				if len(ep.Secrets)+len(history) >= maxActiveSigningSecrets {
+					return errRotationLimit
+				}
 				key, err = d.NewKey()
 				if err != nil {
 					return err
@@ -60,6 +73,10 @@ func patchEndpoint(d Deps) http.Handler {
 			}
 			return q.Notify(ctx)
 		})
+		if errors.Is(err, errRotationLimit) {
+			writeError(w, http.StatusConflict, "rotation_limit", err.Error())
+			return
+		}
 		if mutationError(w, err) {
 			return
 		}

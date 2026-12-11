@@ -17,7 +17,8 @@ Standard Webhooks HMAC-SHA256 signs `id.timestamp.body`. Rotation returns a new
 `whsec_` secret once, archives each previous current secret with its own 24-hour
 expiry, and signs with all unexpired keys. GET never returns keys. Sealed old keys
 are deleted by maintenance after expiry. Repeated rotations preserve the original
-expiry of previously archived keys.
+expiry of previously archived keys. Rotation returns 409 if it would exceed the
+sender's 16-signature bound, preserving every unexpired key.
 
 2xx succeeds. 410 is permanent and disables the endpoint. Redirects are refused;
 3xx, other 4xx/5xx, network errors, timeouts and handler panics retry. The classifier

@@ -72,8 +72,9 @@ paths:
               additionalProperties: false
               properties:
                 disabled: { type: boolean }
-                rotate_secret: { type: boolean, description: Old secret keeps signing for 24h }
+                rotate_secret: { type: boolean, description: Old secret keeps signing for 24h. At most 16 unexpired secrets; further rotation returns 409. }
       responses:
+        "409": { $ref: "#/components/responses/Error" }
         "413": { $ref: "#/components/responses/Error" }
         "415": { $ref: "#/components/responses/Error" }
         "400": { $ref: "#/components/responses/Error" }
