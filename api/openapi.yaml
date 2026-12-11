@@ -72,10 +72,12 @@ paths:
                 disabled: { type: boolean }
                 rotate_secret: { type: boolean, description: Old secret keeps signing for 24h }
       responses:
+        "404": { $ref: "#/components/responses/Error" }
         "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Endpoint" } } } }
         "401": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
         "501": { $ref: "#/components/responses/Error" }
   /v1/endpoints/{id}/recover:
     parameters:
@@ -85,10 +87,12 @@ paths:
       parameters:
         - { name: since, in: query, required: true, schema: { type: string, format: date-time } }
       responses:
+        "404": { $ref: "#/components/responses/Error" }
         "202": { description: Re-queued, content: { application/json: { schema: { type: object, properties: { requeued: { type: integer } } } } } }
         "401": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
         "501": { $ref: "#/components/responses/Error" }
   /v1/messages:
     post:
@@ -138,6 +142,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
         "501": { $ref: "#/components/responses/Error" }
   /v1/deliveries/{id}/retry:
     parameters:
@@ -145,10 +150,12 @@ paths:
     post:
       summary: Move a dead delivery back to queued (same row, audited) (501 today)
       responses:
+        "404": { $ref: "#/components/responses/Error" }
         "202": { description: Re-queued, content: { application/json: { schema: { $ref: "#/components/schemas/Delivery" } } } }
         "401": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
         "501": { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
