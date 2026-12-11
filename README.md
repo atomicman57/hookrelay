@@ -52,8 +52,8 @@ enough to read in an afternoon. **If you need this in production tomorrow, use R
 | REST API: PATCH endpoint, recover, list deliveries, retry | Implemented, tenant-scoped and contract-tested | `internal/httpapi/routes.go` |
 | Telemetry: slog + trace ids, OTel setup, 8 metrics | Implemented; API/client spans and per-attempt links to submit context | `internal/telemetry` |
 | Fake flaky receiver | Implemented (ok/500/429/slow/410/flaky, verifies signatures) | `cmd/fakereceiver` |
-| Dockerfile, compose, Makefile, CI | Compose configuration and image build checked locally; CI has not run | `deploy/`, `.github/workflows/ci.yml` |
-| Terraform (ECS Fargate, RDS, Secrets Manager, ALB) | Validated locally (`fmt`, `init -backend=false`, `validate`, `tflint`); **never planned or applied** | `infra/terraform` |
+| Dockerfile, compose, Makefile, CI | GitHub Actions on every PR: lint, test, OpenAPI, image build + Trivy scan, compose e2e + chaos | `deploy/`, `.github/workflows/ci.yml` |
+| Terraform (ECS Fargate, RDS, Secrets Manager, ALB) | Checked in CI (`fmt`, `init -backend=false`, `validate`, `tflint` with the AWS ruleset, `trivy config`); **never planned or applied** | `infra/terraform` |
 | Kustomize + kind, benchmarks, release workflow | Later milestones (blueprint steps 9–13) | – |
 
 There are no benchmark numbers in this repository yet, and nothing has been deployed.
@@ -183,4 +183,4 @@ unrecorded claim, after its handler has stopped. See ADR-0002 for the precise bo
 
 Remaining choices include tenant fairness, single-probe circuits, secret ciphertext AAD,
 a separate insecure-HTTP/private-target flag, an explicit idempotency-retention promise,
-and benchmark-driven storage tuning. CI has not run on GitHub; there is no remote.
+and benchmark-driven storage tuning.

@@ -1,12 +1,13 @@
 # infra/terraform
 
-> **Status: VALIDATED LOCALLY, NEVER PLANNED OR APPLIED.** Checked with Terraform
-> 1.17.3: `terraform fmt -check -recursive` clean, `terraform init -backend=false`
-> OK (aws provider 6.75.0, random 3.9.1, vpc module 6.9.0), `terraform validate`
-> reports the configuration is valid, and `tflint` 0.66.0 reports no issues.
-> `trivy config` reports advisory findings only (see below). Nothing here has
-> been planned, applied or deployed, and no AWS account has been contacted.
-> `.terraform.lock.hcl` is committed; `.terraform/` is gitignored.
+> **Status: VALIDATED IN CI AND LOCALLY, NEVER PLANNED OR APPLIED.** The `terraform`
+> CI job runs `terraform fmt -check -recursive`, `terraform init -backend=false
+> -lockfile=readonly`, `terraform validate`, `tflint` (with the pinned AWS ruleset,
+> see `.tflint.hcl`) and `trivy config` on every pull request, using Terraform 1.17.3,
+> TFLint 0.66.0 and Trivy 0.76.2. The job has no cloud credentials and never runs
+> `plan` or `apply`. Nothing here has been planned, applied or deployed, and no AWS
+> account has been contacted. `.terraform.lock.hcl` is committed; `.terraform/` is
+> gitignored.
 
 What it describes (blueprint 9):
 
@@ -32,25 +33,33 @@ delivery; scale on `relay_queue_depth` later), EKS (Kustomize manifests and kind
 ```sh
 cd infra/terraform
 terraform fmt -check -recursive
-terraform init -backend=false
+terraform init -backend=false -lockfile=readonly
 terraform validate
-tflint && trivy config .
+tflint --init && tflint --recursive
+trivy config --severity HIGH,CRITICAL --exit-code 1 --ignorefile .trivyignore .
 ```
 
-The provider/module major versions (`aws ~> 6.0`, `vpc ~> 6.0`) resolve and
-validate. `trivy config` (0.76.2) exits 0 by default; with `--exit-code 1` it
-fails on these advisory findings, none of which are configuration errors:
+## Security scan policy
+
+CI fails on any HIGH or CRITICAL `trivy config` finding that is not listed in
+[`.trivyignore`](.trivyignore). Three findings are accepted there, each with its
+reason; they are deliberate parts of this design, not configuration errors:
 
 - CRITICAL AWS-0054: the port-80 listener serves plain HTTP when
-  `certificate_arn` is empty (documented demo-only default; set a certificate
-  for HTTPS).
+  `certificate_arn` is empty (documented demo-only default; with a certificate
+  it redirects to HTTPS).
 - CRITICAL AWS-0104: app tasks have unrestricted egress, needed to deliver
   webhooks to arbitrary customer URLs (SSRF is enforced in the app).
-- HIGH AWS-0053: the ALB is public by design.
+- HIGH AWS-0053: the ALB is public by design (it is the ingest endpoint).
+
+MEDIUM and LOW findings are advisory and do not fail CI. Running `trivy config .`
+without flags lists them; they are hardening items for a real deployment:
+
 - MEDIUM: RDS IAM authentication off (AWS-0176); VPC flow logs off in the vpc
   module (AWS-0178).
-- LOW: no customer-managed KMS keys for the log group and secrets, missing
-  security-group rule descriptions, RDS Performance Insights off.
+- LOW: no customer-managed KMS keys for the log group and secrets (AWS-0017,
+  AWS-0098), missing security-group rule descriptions (AWS-0124), RDS Performance
+  Insights off (AWS-0133).
 
 ## If you ever apply it (throwaway account only)
 
