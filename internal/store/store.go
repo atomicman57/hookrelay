@@ -1,8 +1,7 @@
 // Package store owns Postgres: the pool, migrations, sqlc-generated queries
 // (package db) and thin wrappers around the hot-path SQL from blueprint 6.
 //
-// The SQL is given; what the engine does with it (when to claim, how to fence,
-// when to release) lives in internal/engine and is Blessing's to write.
+// The engine owns claim scheduling, fencing decisions and shutdown ordering.
 package store
 
 import (
@@ -63,11 +62,12 @@ func (s *Store) Tx(ctx context.Context, fn func(q *db.Queries) error) error {
 
 // Claim runs ClaimDeliveries: marks up to batch due deliveries running for workerID,
 // increments attempt (the fencing token) and sets lease_expires_at = now() + lease.
-func (s *Store) Claim(ctx context.Context, workerID string, batch int, lease time.Duration) ([]db.Delivery, error) {
+func (s *Store) Claim(ctx context.Context, workerID string, batch int, lease time.Duration, maxAttempts int) ([]db.Delivery, error) {
 	return s.Q.ClaimDeliveries(ctx, db.ClaimDeliveriesParams{
-		WorkerID: workerID,
-		Lease:    pgtype.Interval{Microseconds: lease.Microseconds(), Valid: true},
-		Batch:    int32(max(0, min(batch, 1<<20))), //nolint:gosec // bounded above
+		WorkerID:    workerID,
+		MaxAttempts: int32(max(1, min(maxAttempts, 1<<20))),
+		Lease:       pgtype.Interval{Microseconds: lease.Microseconds(), Valid: true},
+		Batch:       int32(max(0, min(batch, 1<<20))), //nolint:gosec // bounded above
 	})
 }
 

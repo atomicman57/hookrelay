@@ -18,29 +18,36 @@ WITH due AS (
   SELECT d.id FROM deliveries d
   JOIN endpoints e ON e.id = d.endpoint_id
   WHERE d.state = 'queued' AND d.run_at <= now()
+    AND d.attempt - d.budget_base < $3::int
     AND e.disabled_at IS NULL
     AND (e.circuit_open_until IS NULL OR e.circuit_open_until <= now())
   ORDER BY d.run_at
-  LIMIT $3
+  LIMIT $4
   FOR UPDATE OF d SKIP LOCKED
 )
 UPDATE deliveries d
 SET state = 'running', attempt = d.attempt + 1,
     locked_by = $1::text, lease_expires_at = now() + $2::interval
 FROM due WHERE d.id = due.id
-RETURNING d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at
+RETURNING d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at, d.budget_base
 `
 
 type ClaimDeliveriesParams struct {
-	WorkerID string
-	Lease    pgtype.Interval
-	Batch    int32
+	WorkerID    string
+	Lease       pgtype.Interval
+	MaxAttempts int32
+	Batch       int32
 }
 
 // Blueprint 6. One short statement; no work happens inside it and no tx spans the HTTP call. Skips endpoints that are
 // disabled or whose circuit is open, so healthy endpoints are never blocked.
 func (q *Queries) ClaimDeliveries(ctx context.Context, arg ClaimDeliveriesParams) ([]Delivery, error) {
-	rows, err := q.db.Query(ctx, claimDeliveries, arg.WorkerID, arg.Lease, arg.Batch)
+	rows, err := q.db.Query(ctx, claimDeliveries,
+		arg.WorkerID,
+		arg.Lease,
+		arg.MaxAttempts,
+		arg.Batch,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -60,6 +67,7 @@ func (q *Queries) ClaimDeliveries(ctx context.Context, arg ClaimDeliveriesParams
 			&i.TraceContext,
 			&i.CreatedAt,
 			&i.FinishedAt,
+			&i.BudgetBase,
 		); err != nil {
 			return nil, err
 		}
@@ -178,7 +186,7 @@ func (q *Queries) FinishDelivery(ctx context.Context, arg FinishDeliveryParams) 
 }
 
 const getDelivery = `-- name: GetDelivery :one
-SELECT id, message_id, endpoint_id, state, attempt, run_at, locked_by, lease_expires_at, trace_context, created_at, finished_at FROM deliveries WHERE id = $1
+SELECT id, message_id, endpoint_id, state, attempt, run_at, locked_by, lease_expires_at, trace_context, created_at, finished_at, budget_base FROM deliveries WHERE id = $1
 `
 
 // Worker-only queries below (claims/results/maintenance) intentionally span tenants.
@@ -198,12 +206,13 @@ func (q *Queries) GetDelivery(ctx context.Context, id uuid.UUID) (Delivery, erro
 		&i.TraceContext,
 		&i.CreatedAt,
 		&i.FinishedAt,
+		&i.BudgetBase,
 	)
 	return i, err
 }
 
 const getTenantDelivery = `-- name: GetTenantDelivery :one
-SELECT d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at FROM deliveries d
+SELECT d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at, d.budget_base FROM deliveries d
 JOIN messages m ON m.id = d.message_id
 JOIN endpoints e ON e.id = d.endpoint_id
 WHERE d.id = $1 AND m.tenant_id = $2 AND e.tenant_id = $2
@@ -230,6 +239,7 @@ func (q *Queries) GetTenantDelivery(ctx context.Context, arg GetTenantDeliveryPa
 		&i.TraceContext,
 		&i.CreatedAt,
 		&i.FinishedAt,
+		&i.BudgetBase,
 	)
 	return i, err
 }
@@ -238,7 +248,6 @@ const insertAttempt = `-- name: InsertAttempt :exec
 INSERT INTO delivery_attempts (delivery_id, attempt, started_at, duration_ms, status_code, error, response_snippet, outcome, trace_id)
 VALUES ($1, $2, $3, $4,
         $5, $6, $7, $8, $9)
-ON CONFLICT (delivery_id, attempt) DO NOTHING
 `
 
 type InsertAttemptParams struct {
@@ -269,7 +278,7 @@ func (q *Queries) InsertAttempt(ctx context.Context, arg InsertAttemptParams) er
 }
 
 const listDeadDeliveries = `-- name: ListDeadDeliveries :many
-SELECT d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at FROM deliveries d
+SELECT d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at, d.budget_base FROM deliveries d
 JOIN endpoints e ON e.id = d.endpoint_id
 WHERE e.tenant_id = $1 AND d.state = 'dead'
   AND ($2::uuid IS NULL OR d.endpoint_id = $2)
@@ -304,6 +313,7 @@ func (q *Queries) ListDeadDeliveries(ctx context.Context, arg ListDeadDeliveries
 			&i.TraceContext,
 			&i.CreatedAt,
 			&i.FinishedAt,
+			&i.BudgetBase,
 		); err != nil {
 			return nil, err
 		}
@@ -316,7 +326,7 @@ func (q *Queries) ListDeadDeliveries(ctx context.Context, arg ListDeadDeliveries
 }
 
 const listDeliveriesForMessage = `-- name: ListDeliveriesForMessage :many
-SELECT d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at FROM deliveries d JOIN messages m ON m.id = d.message_id
+SELECT d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at, d.budget_base FROM deliveries d JOIN messages m ON m.id = d.message_id
 WHERE d.message_id = $1 AND m.tenant_id = $2 ORDER BY d.created_at, d.id
 `
 
@@ -346,6 +356,64 @@ func (q *Queries) ListDeliveriesForMessage(ctx context.Context, arg ListDeliveri
 			&i.TraceContext,
 			&i.CreatedAt,
 			&i.FinishedAt,
+			&i.BudgetBase,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTenantDeliveries = `-- name: ListTenantDeliveries :many
+SELECT d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at, d.budget_base FROM deliveries d JOIN endpoints e ON e.id = d.endpoint_id
+JOIN messages m ON m.id = d.message_id
+WHERE e.tenant_id = $1 AND m.tenant_id = $1
+ AND ($2::text IS NULL OR d.state::text = $2)
+ AND ($3::uuid IS NULL OR d.endpoint_id = $3)
+ AND ($4::uuid IS NULL OR d.id > $4)
+ORDER BY d.id LIMIT $5
+`
+
+type ListTenantDeliveriesParams struct {
+	TenantID    uuid.UUID
+	FilterState *string
+	EndpointID  *uuid.UUID
+	CursorID    *uuid.UUID
+	MaxRows     int32
+}
+
+func (q *Queries) ListTenantDeliveries(ctx context.Context, arg ListTenantDeliveriesParams) ([]Delivery, error) {
+	rows, err := q.db.Query(ctx, listTenantDeliveries,
+		arg.TenantID,
+		arg.FilterState,
+		arg.EndpointID,
+		arg.CursorID,
+		arg.MaxRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Delivery
+	for rows.Next() {
+		var i Delivery
+		if err := rows.Scan(
+			&i.ID,
+			&i.MessageID,
+			&i.EndpointID,
+			&i.State,
+			&i.Attempt,
+			&i.RunAt,
+			&i.LockedBy,
+			&i.LeaseExpiresAt,
+			&i.TraceContext,
+			&i.CreatedAt,
+			&i.FinishedAt,
+			&i.BudgetBase,
 		); err != nil {
 			return nil, err
 		}
@@ -410,9 +478,9 @@ func (q *Queries) QueueDepth(ctx context.Context) ([]QueueDepthRow, error) {
 
 const reapExpired = `-- name: ReapExpired :many
 UPDATE deliveries
-SET state = CASE WHEN attempt >= $1::int THEN 'dead'::delivery_state ELSE 'queued'::delivery_state END,
+SET state = CASE WHEN attempt - budget_base >= $1::int THEN 'dead'::delivery_state ELSE 'queued'::delivery_state END,
     run_at = now(), lease_expires_at = NULL, locked_by = NULL,
-    finished_at = CASE WHEN attempt >= $1::int THEN now() ELSE NULL END
+    finished_at = CASE WHEN attempt - budget_base >= $1::int THEN now() ELSE NULL END
 WHERE id IN (SELECT id FROM deliveries
              WHERE state = 'running' AND lease_expires_at < now()
              ORDER BY lease_expires_at LIMIT 100
@@ -448,9 +516,13 @@ func (q *Queries) ReapExpired(ctx context.Context, maxAttempts int32) ([]ReapExp
 }
 
 const recoverSince = `-- name: RecoverSince :execrows
-UPDATE deliveries SET state = 'queued', run_at = now(), attempt = 0, finished_at = NULL
-WHERE deliveries.endpoint_id = $1 AND deliveries.state = 'dead' AND finished_at >= $2::timestamptz
+WITH replayed AS (
+ UPDATE deliveries SET state = 'queued', run_at = now(), budget_base = attempt, finished_at = NULL
+ WHERE deliveries.endpoint_id = $1 AND deliveries.state = 'dead' AND finished_at >= $2::timestamptz
  AND EXISTS (SELECT 1 FROM endpoints e WHERE e.id = deliveries.endpoint_id AND e.tenant_id = $3)
+ RETURNING id, budget_base
+)
+INSERT INTO delivery_replays (delivery_id, budget_base) SELECT id, budget_base FROM replayed
 `
 
 type RecoverSinceParams struct {
@@ -459,7 +531,6 @@ type RecoverSinceParams struct {
 	TenantID   uuid.UUID
 }
 
-// The post-outage button: requeue every dead delivery for an endpoint that died since a time.
 func (q *Queries) RecoverSince(ctx context.Context, arg RecoverSinceParams) (int64, error) {
 	result, err := q.db.Exec(ctx, recoverSince, arg.EndpointID, arg.Since, arg.TenantID)
 	if err != nil {
@@ -472,6 +543,7 @@ const releaseRunning = `-- name: ReleaseRunning :execrows
 UPDATE deliveries
 SET state = 'queued', run_at = now(), attempt = attempt - 1, lease_expires_at = NULL, locked_by = NULL
 WHERE locked_by = $1::text AND state = 'running'
+ AND NOT EXISTS (SELECT 1 FROM delivery_attempts a WHERE a.delivery_id = deliveries.id AND a.attempt = deliveries.attempt)
 `
 
 // Graceful shutdown: hand back this worker's unfinished leases. attempt - 1 keeps the
@@ -485,9 +557,13 @@ func (q *Queries) ReleaseRunning(ctx context.Context, workerID string) (int64, e
 }
 
 const retryDeadDelivery = `-- name: RetryDeadDelivery :execrows
-UPDATE deliveries SET state = 'queued', run_at = now(), attempt = 0, finished_at = NULL
-WHERE deliveries.id = $1 AND deliveries.state = 'dead'
+WITH replayed AS (
+ UPDATE deliveries SET state = 'queued', run_at = now(), budget_base = attempt, finished_at = NULL
+ WHERE deliveries.id = $1 AND deliveries.state = 'dead'
  AND EXISTS (SELECT 1 FROM endpoints e WHERE e.id = deliveries.endpoint_id AND e.tenant_id = $2)
+ RETURNING id, budget_base
+)
+INSERT INTO delivery_replays (delivery_id, budget_base) SELECT id, budget_base FROM replayed
 `
 
 type RetryDeadDeliveryParams struct {
@@ -495,7 +571,7 @@ type RetryDeadDeliveryParams struct {
 	TenantID uuid.UUID
 }
 
-// dead -> queued on the same row. attempt is reset so the delivery gets a fresh budget.
+// Preserve the fencing token and atomically audit the new retry budget.
 func (q *Queries) RetryDeadDelivery(ctx context.Context, arg RetryDeadDeliveryParams) (int64, error) {
 	result, err := q.db.Exec(ctx, retryDeadDelivery, arg.ID, arg.TenantID)
 	if err != nil {

@@ -1,21 +1,13 @@
 // Package engine delivers queued work: claim loop, bounded worker pool, reaper,
 // cleaner, retry schedule, circuit math and graceful shutdown.
-//
-// Status: the pure helpers (retry.go, circuit.go) are implemented and tested.
-// The loop itself (engine.go) is stubbed: every function there returns
-// ErrNotImplemented and carries a TODO(blessing) block with its invariants.
 package engine
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/google/uuid"
 )
-
-// ErrNotImplemented is returned by every engine-loop stub until Blessing writes it.
-var ErrNotImplemented = errors.New("engine not implemented yet (TODO(blessing))")
 
 // Handler is the engine's only abstraction (blueprint 7.3a). internal/webhook
 // satisfies it; tests use 10-line fakes.

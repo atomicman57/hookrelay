@@ -22,7 +22,7 @@ func TestMigrationsUpDown(t *testing.T) {
 	pool := testutil.NewEmptyPool(t)
 	ctx := t.Context()
 	up, err := store.MigrateUp(ctx, pool)
-	if err != nil || len(up) != 1 || up[0] != 1 {
+	if err != nil || len(up) != 2 || up[0] != 1 || up[1] != 2 {
 		t.Fatalf("up = %v, %v", up, err)
 	}
 	var fillfactor string
@@ -43,7 +43,7 @@ func TestMigrationsUpDown(t *testing.T) {
 		t.Fatalf("second up should be a no-op: %v, %v", again, err)
 	}
 	down, err := store.MigrateDown(ctx, pool)
-	if err != nil || len(down) != 1 {
+	if err != nil || len(down) != 2 || down[0] != 2 || down[1] != 1 {
 		t.Fatalf("down = %v, %v", down, err)
 	}
 	var n int
@@ -54,7 +54,7 @@ func TestMigrationsUpDown(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_type WHERE typname='delivery_state')`).Scan(&enumExists); err != nil || enumExists {
 		t.Fatalf("enum remains: %v %v", enumExists, err)
 	}
-	if up, err := store.MigrateUp(ctx, pool); err != nil || len(up) != 1 {
+	if up, err := store.MigrateUp(ctx, pool); err != nil || len(up) != 2 {
 		t.Fatalf("up after down: %v %v", up, err)
 	}
 }
@@ -75,7 +75,7 @@ func TestClaimConcurrentNeverDoubleAssigns(t *testing.T) {
 		wg.Go(func() {
 			id := "worker-" + string(rune('A'+w%26)) + uuid.NewString()[:4]
 			for {
-				got, err := s.Claim(context.Background(), id, batch, 30*time.Second)
+				got, err := s.Claim(context.Background(), id, batch, 30*time.Second, 100)
 				if err != nil {
 					errs <- err
 					return
@@ -157,7 +157,7 @@ func TestReapRequeuesAndKillsAtMaxAttempts(t *testing.T) {
 	testutil.Deliveries(t, pool, 3)
 	const maxAttempts = 3
 
-	claimed, err := s.Claim(ctx, "w", 3, 30*time.Second)
+	claimed, err := s.Claim(ctx, "w", 3, 30*time.Second, 100)
 	if err != nil || len(claimed) != 3 {
 		t.Fatalf("claim: %d %v", len(claimed), err)
 	}
@@ -196,10 +196,10 @@ func TestReleaseRunningGivesAttemptBack(t *testing.T) {
 	s := store.New(pool)
 	ctx := t.Context()
 	testutil.Deliveries(t, pool, 4)
-	if _, err := s.Claim(ctx, "mine", 3, 30*time.Second); err != nil {
+	if _, err := s.Claim(ctx, "mine", 3, 30*time.Second, 100); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Claim(ctx, "other", 1, 30*time.Second); err != nil {
+	if _, err := s.Claim(ctx, "other", 1, 30*time.Second, 100); err != nil {
 		t.Fatal(err)
 	}
 	n, err := s.ReleaseRunning(context.WithoutCancel(ctx), "mine")
@@ -224,19 +224,19 @@ func TestClaimSkipsDisabledAndOpenCircuit(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE endpoints SET circuit_open_until = now() + interval '1 minute' WHERE id = $1`, ep); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.Claim(ctx, "w", 10, time.Minute); len(got) != 0 {
+	if got, _ := s.Claim(ctx, "w", 10, time.Minute, 100); len(got) != 0 {
 		t.Fatalf("claimed %d deliveries for an open circuit", len(got))
 	}
 	if _, err := pool.Exec(ctx, `UPDATE endpoints SET circuit_open_until = now() - interval '1 second', disabled_at = now() WHERE id = $1`, ep); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.Claim(ctx, "w", 10, time.Minute); len(got) != 0 {
+	if got, _ := s.Claim(ctx, "w", 10, time.Minute, 100); len(got) != 0 {
 		t.Fatalf("claimed %d deliveries for a disabled endpoint", len(got))
 	}
 	if _, err := pool.Exec(ctx, `UPDATE endpoints SET disabled_at = NULL WHERE id = $1`, ep); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.Claim(ctx, "w", 10, time.Minute); len(got) != 2 {
+	if got, _ := s.Claim(ctx, "w", 10, time.Minute, 100); len(got) != 2 {
 		t.Fatalf("probe after cooldown should claim both, got %d", len(got))
 	}
 }
@@ -328,7 +328,7 @@ func TestRetryDeadAndRecoverSince(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Fatalf("recover since 1h requeued %d, %v", n, err)
 	}
-	if d, _ := s.Q.GetDelivery(ctx, recent); d.State != db.DeliveryStateQueued || d.Attempt != 0 {
+	if d, _ := s.Q.GetDelivery(ctx, recent); d.State != db.DeliveryStateQueued || d.Attempt != 10 || d.BudgetBase != 10 {
 		t.Fatalf("recovered row = %+v", d)
 	}
 	var old uuid.UUID
@@ -368,7 +368,7 @@ func TestQueueStats(t *testing.T) {
 	s := store.New(pool)
 	ctx := t.Context()
 	testutil.Deliveries(t, pool, 4)
-	if _, err := s.Claim(ctx, "w", 1, time.Minute); err != nil {
+	if _, err := s.Claim(ctx, "w", 1, time.Minute, 100); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := s.Q.QueueDepth(ctx)
@@ -413,7 +413,7 @@ func TestSealerRoundTrip(t *testing.T) {
 
 func claimOne(t *testing.T, s *store.Store, worker string) db.Delivery {
 	t.Helper()
-	got, err := s.Claim(t.Context(), worker, 1, 30*time.Second)
+	got, err := s.Claim(t.Context(), worker, 1, 30*time.Second, 100)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("claim: %d rows, %v", len(got), err)
 	}

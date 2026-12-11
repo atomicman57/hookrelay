@@ -10,19 +10,13 @@ import (
 	"time"
 
 	"github.com/atomicman57/hookrelay/internal/config"
-	"github.com/atomicman57/hookrelay/internal/engine"
 )
 
-// The worker role must not take the API down while the engine is a stub.
-func TestRunWorkerToleratesStubEngine(t *testing.T) {
-	var logs bytes.Buffer
-	log := slog.New(slog.NewTextHandler(&logs, nil))
-	stub := engine.New(engine.Config{}, nil, nil, nil, nil, nil)
-	if err := runWorker(t.Context(), log, stub.Run); err != nil {
-		t.Fatalf("runWorker = %v, want nil while the engine is a stub", err)
-	}
-	if !strings.Contains(logs.String(), "engine not implemented yet (TODO(blessing))") {
-		t.Fatalf("missing clear log line, got: %s", logs.String())
+func TestRunWorkerCleanShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := runWorker(ctx, nil, func(ctx context.Context) error { return ctx.Err() }); err != nil {
+		t.Fatal(err)
 	}
 }
 

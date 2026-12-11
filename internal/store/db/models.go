@@ -91,6 +91,7 @@ type Delivery struct {
 	TraceContext   []byte
 	CreatedAt      time.Time
 	FinishedAt     *time.Time
+	BudgetBase     int32
 }
 
 type DeliveryAttempt struct {
@@ -106,6 +107,13 @@ type DeliveryAttempt struct {
 	TraceID         *string
 }
 
+type DeliveryReplay struct {
+	ID         int64
+	DeliveryID uuid.UUID
+	BudgetBase int32
+	CreatedAt  time.Time
+}
+
 type Endpoint struct {
 	ID                  uuid.UUID
 	TenantID            uuid.UUID
@@ -117,6 +125,12 @@ type Endpoint struct {
 	CircuitOpenUntil    *time.Time
 	FirstFailureAt      *time.Time
 	CreatedAt           time.Time
+}
+
+type EndpointSecretHistory struct {
+	EndpointID uuid.UUID
+	Secret     []byte
+	ExpiresAt  time.Time
 }
 
 type Message struct {

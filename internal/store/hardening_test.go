@@ -149,3 +149,65 @@ func TestInvalidDatabaseConfigDoesNotLeak(t *testing.T) {
 		t.Fatalf("invalid config error: %v", err)
 	}
 }
+
+func TestReplayBudgetFencingAndReap(t *testing.T) {
+	pool := testutil.NewPool(t)
+	s := store.New(pool)
+	ep := testutil.Deliveries(t, pool, 1)
+	ctx := t.Context()
+	first, err := s.Claim(ctx, "original", 1, time.Minute, 100)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("claim %v %v", first, err)
+	}
+	d := first[0]
+	now := time.Now()
+	if err := s.Q.InsertAttempt(ctx, db.InsertAttemptParams{DeliveryID: d.ID, Attempt: d.Attempt, StartedAt: now, Outcome: "permanent"}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.Finish(ctx, store.Finish{ID: d.ID, Attempt: 1, State: db.DeliveryStateDead, RunAt: now, FinishedAt: &now}); err != nil || !ok {
+		t.Fatalf("finish %v %v", ok, err)
+	}
+	var tenant uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT tenant_id FROM endpoints WHERE id=$1`, ep).Scan(&tenant); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.Q.RetryDeadDelivery(ctx, db.RetryDeadDeliveryParams{ID: d.ID, TenantID: tenant}); err != nil || n != 1 {
+		t.Fatalf("retry %d %v", n, err)
+	}
+	second, err := s.Claim(ctx, "replayed", 1, time.Minute, 100)
+	if err != nil || len(second) != 1 || second[0].Attempt != 2 || second[0].BudgetBase != 1 {
+		t.Fatalf("replay %v %v", second, err)
+	}
+	if ok, err := s.Finish(ctx, store.Finish{ID: d.ID, Attempt: 1, State: db.DeliveryStateSucceeded, RunAt: now}); err != nil || ok {
+		t.Fatalf("stale finish %v %v", ok, err)
+	}
+	if err := s.Q.InsertAttempt(ctx, db.InsertAttemptParams{DeliveryID: d.ID, Attempt: 2, StartedAt: now, Outcome: "retry"}); err != nil {
+		t.Fatal(err)
+	}
+	// A release must never reuse an attempt that has an audit record.
+	if n, err := s.ReleaseRunning(ctx, "replayed"); err != nil || n != 0 {
+		t.Fatalf("release recorded attempt %d %v", n, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE deliveries SET lease_expires_at=now()-interval '1 second'`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.Reap(ctx, 2)
+	if err != nil || len(rows) != 1 || rows[0].State != db.DeliveryStateQueued {
+		t.Fatalf("fresh budget reaper %v %v", rows, err)
+	}
+	third, err := s.Claim(ctx, "again", 1, time.Minute, 100)
+	if err != nil || len(third) != 1 || third[0].Attempt != 3 {
+		t.Fatalf("third %v %v", third, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE deliveries SET lease_expires_at=now()-interval '1 second'`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = s.Reap(ctx, 2)
+	if err != nil || len(rows) != 1 || rows[0].State != db.DeliveryStateDead {
+		t.Fatalf("budget exhausted %v %v", rows, err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM delivery_attempts WHERE delivery_id=$1`, d.ID).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("history %d %v", n, err)
+	}
+}

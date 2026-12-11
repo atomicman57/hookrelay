@@ -1,18 +1,43 @@
-# ADR-0003: Postgres-only dispatch, NOTIFY optional
+# ADR-0003: Postgres-only dispatch, optional notifications
 
-- Status: proposed (stub; to be completed with build step 4 and the benchmarks)
+Status: accepted for the local implementation.
 
-## Decision (intended)
+## Context
 
-- Postgres is the only datastore. The deliveries table is the queue (and the outbox):
-  claim with `FOR UPDATE SKIP LOCKED`, enqueue in the same transaction as the message.
-- Polling every ≤ 1 s is the correctness floor. `LISTEN/NOTIFY` is an optional
-  accelerator (`RELAY_NOTIFY=on|off`): one NOTIFY per publish transaction, debounced by
-  the listener, on a dedicated connection.
+Enqueueing and message persistence must commit together. A second broker would add
+a dual-write recovery problem. Notifications can disappear on disconnect and must
+not determine correctness.
 
-To write: the trade-offs (table bloat and vacuum on a hot table, mitigated by short
-statements, fillfactor 70, aggressive autovacuum and a retention cleaner; NOTIFY's
-commit-time lock under many concurrent writers, reported by Recall.ai); the measured
-NOTIFY on/off result (none yet); what would change my mind (exact global per-endpoint
-rate limiting across replicas, or a benchmark showing Postgres write amplification is the
-bottleneck → consider Redis for that one job).
+## Decision
+
+Postgres stores messages, deliveries, attempts, replay audits and circuit health.
+Transactional fan-out creates deliveries and optionally sends `pg_notify` at commit.
+Workers always poll at an interval no greater than one second, also waking when an
+attempt frees a slot. A buffered single-element notification channel and debounce
+limit notification-driven claims.
+
+With `RELAY_NOTIFY=on`, each engine owns a dedicated `pgx.ConnectConfig` connection,
+issues `LISTEN relay`, and reconnects with exponential backoff from 100 ms to 5 s.
+With notifications off there is no listener or connection. Use a direct/session
+connection for workers; a transaction-mode PgBouncer URL cannot support LISTEN.
+Replay mutations also notify after their transaction commits.
+
+## Alternatives
+
+Redis or Kafka adds operational and consistency costs without measured need.
+Polling alone is supported, but may add up to one polling interval of idle delay.
+Transaction-pooled LISTEN cannot retain session state.
+
+## Consequences
+
+Claims and maintenance use short statements and bounded batches. Retention deletes
+finished deliveries and then old orphan messages. Hot-table fillfactor and autovacuum
+settings are configured, but no load/vacuum benchmark has established their ceiling.
+NOTIFY is best effort; disconnects only remove an accelerator. A noisy tenant can
+still delay others. No on/off throughput comparison has been measured.
+
+## What would change my mind
+
+Measured Postgres write amplification, lock contention or queue latency could justify
+partitioning, fairer claims, or an additional datastore for a specific bottleneck.
+Benchmark evidence must precede that change.
