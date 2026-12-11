@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -32,8 +33,9 @@ const usage = "usage: relay serve [-roles api,worker] | migrate [up|down] | seed
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, os.Args[1:], os.Stdout); err != nil {
+	err := run(ctx, os.Args[1:], os.Stdout)
+	stop()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "relay:", err)
 		os.Exit(1)
 	}
@@ -47,6 +49,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	case "--version", "-version", "version":
 		_, err := fmt.Fprintln(out, version)
 		return err
+	case "healthcheck":
+		return healthcheck(ctx)
 	case "serve":
 		return serve(ctx, args[1:])
 	case "migrate":
@@ -58,7 +62,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 }
 
-func serve(ctx context.Context, args []string) error {
+func serve(ctx context.Context, args []string) error { return serveOn(ctx, args, nil) }
+
+func serveOn(ctx context.Context, args []string, listener net.Listener) error {
 	cfg, err := config.FromEnv()
 	if err != nil {
 		return err
@@ -77,7 +83,13 @@ func serve(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = shutdownTracing(context.WithoutCancel(ctx)) }()
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := shutdownTracing(shutdownCtx); err != nil {
+			log.Error("shutdown tracing failed")
+		}
+	}()
 
 	pool, err := store.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -92,7 +104,7 @@ func serve(ctx context.Context, args []string) error {
 	reg, metrics := newRegistry(s)
 
 	var draining atomic.Bool
-	srv := &http.Server{Addr: cfg.HTTPAddr, ReadHeaderTimeout: 5 * time.Second, Handler: httpapi.NewServer(httpapi.Deps{
+	srv := &http.Server{Addr: cfg.HTTPAddr, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 32 << 10, Handler: httpapi.NewServer(httpapi.Deps{
 		Store: s, Sealer: sealer, Log: log, Gatherer: reg, Draining: draining.Load, Notify: cfg.Notify,
 		AllowInsecureTargets: cfg.AllowInsecureTargets, RateLimit: rate.Limit(cfg.RateLimitRPS),
 		RateBurst: cfg.RateLimitBurst, OpsOnly: !cfg.HasRole("api"),
@@ -100,8 +112,14 @@ func serve(ctx context.Context, args []string) error {
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
 		log.Info("http listening", "addr", cfg.HTTPAddr, "api", cfg.HasRole("api"))
-		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-			return err
+		var serveErr error
+		if listener == nil {
+			serveErr = srv.ListenAndServe()
+		} else {
+			serveErr = srv.Serve(listener)
+		}
+		if !errors.Is(serveErr, http.ErrServerClosed) {
+			return serveErr
 		}
 		return nil
 	})
@@ -110,7 +128,11 @@ func serve(ctx context.Context, args []string) error {
 		draining.Store(true) // /readyz -> 503 so load balancers stop sending traffic
 		sctx, cancel := context.WithTimeout(context.WithoutCancel(gctx), 10*time.Second)
 		defer cancel()
-		return srv.Shutdown(sctx)
+		if err := srv.Shutdown(sctx); err != nil {
+			_ = srv.Close() // force active connections closed after the grace period
+			return fmt.Errorf("shutdown HTTP: %w", err)
+		}
+		return nil
 	})
 	if cfg.HasRole("worker") {
 		sender := webhook.NewSender(webhook.Options{Timeout: cfg.AttemptTimeout,
@@ -119,6 +141,6 @@ func serve(ctx context.Context, args []string) error {
 		g.Go(func() error { return runWorker(gctx, log, eng.Run) })
 	}
 	err = g.Wait()
-	log.Info("relay stopped", "err", err)
+	log.Info("relay stopped")
 	return err
 }

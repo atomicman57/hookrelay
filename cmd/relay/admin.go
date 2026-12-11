@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -37,8 +38,8 @@ func migrate(ctx context.Context, args []string, out io.Writer) error {
 	default:
 		return fmt.Errorf("migrate: want up or down, got %q", dir)
 	}
-	_, _ = fmt.Fprintf(out, "migrate %s: applied versions %v\n", dir, applied)
-	return err
+	_, writeErr := fmt.Fprintf(out, "migrate %s: applied versions %v\n", dir, applied)
+	return errors.Join(err, writeErr)
 }
 
 func seed(ctx context.Context, args []string, out io.Writer) error {

@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,21 +20,16 @@ import (
 
 func TestMain(m *testing.M) { testutil.Main(m) }
 
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = l.Close() }()
-	return l.Addr().String()
-}
-
 // Smoke test of the real binary wiring: migrate, seed, serve, publish, shut down.
 // The engine is a stub today, so the delivery stays queued and the API keeps serving.
 func TestServeSmoke(t *testing.T) {
 	dsn := testutil.NewDSN(t)
-	addr := freeAddr(t)
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	addr := listener.Addr().String()
 	t.Setenv("RELAY_DATABASE_URL", dsn)
 	t.Setenv("RELAY_HTTP_ADDR", addr)
 	t.Setenv("RELAY_SECRETS_KEY", "aG9va3JlbGF5LWRldi1vbmx5LW5vdC1hLXNlY3JldCE=")
@@ -54,14 +51,37 @@ func TestServeSmoke(t *testing.T) {
 
 	sctx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- run(sctx, []string{"serve"}, io.Discard) }()
+	go func() { done <- serveOn(sctx, nil, listener) }()
+	var stopped sync.Once
+	stop := func() {
+		stopped.Do(func() {
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("serve shutdown: %v", err)
+				}
+			case <-time.After(15 * time.Second):
+				t.Error("serve did not stop")
+			}
+		})
+	}
+	t.Cleanup(stop)
 	base := "http://" + addr
+	client := &http.Client{Timeout: 2 * time.Second}
+	get := func(path string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+		if err != nil {
+			return nil, err
+		}
+		return client.Do(req)
+	}
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		resp, err := http.Get(base + "/readyz")
+		resp, err := get("/readyz")
 		if err == nil {
 			_ = resp.Body.Close()
-			if resp.StatusCode == 200 {
+			if resp.StatusCode == http.StatusOK {
 				break
 			}
 		}
@@ -74,11 +94,12 @@ func TestServeSmoke(t *testing.T) {
 	call := func(method, path string, body any, hdr map[string]string) (int, map[string]any) {
 		b, _ := json.Marshal(body)
 		req, _ := http.NewRequestWithContext(ctx, method, base+path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+key)
 		for k, v := range hdr {
 			req.Header.Set(k, v)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -99,7 +120,7 @@ func TestServeSmoke(t *testing.T) {
 	if code != 200 || len(ds) != 1 {
 		t.Fatalf("get message = %d %v", code, got)
 	}
-	resp, err := http.Get(base + "/metrics")
+	resp, err := get("/metrics")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,13 +130,16 @@ func TestServeSmoke(t *testing.T) {
 		t.Fatalf("metrics should show one queued delivery:\n%s", metrics)
 	}
 
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("serve returned %v after SIGTERM-equivalent, want nil", err)
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("serve did not stop")
+	stop()
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestMigrateReportsOutputFailure(t *testing.T) {
+	t.Setenv("RELAY_DATABASE_URL", testutil.NewDSN(t))
+	if err := migrate(t.Context(), []string{"up"}, failingWriter{}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("output failure: %v", err)
 	}
 }

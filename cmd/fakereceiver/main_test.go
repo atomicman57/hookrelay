@@ -2,10 +2,10 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,9 +17,9 @@ func signed(t *testing.T, key []byte, id string) *http.Request {
 	t.Helper()
 	body := `{"type":"x","timestamp":"2026-12-11T00:00:00Z","data":{}}`
 	now := time.Now()
-	r := httptest.NewRequest("POST", "/hook", strings.NewReader(body))
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/hook", strings.NewReader(body))
 	r.Header.Set(webhook.HeaderID, id)
-	r.Header.Set(webhook.HeaderTimestamp, fmt.Sprint(now.Unix()))
+	r.Header.Set(webhook.HeaderTimestamp, strconv.FormatInt(now.Unix(), 10))
 	r.Header.Set(webhook.HeaderSignature, webhook.Sign(key, id, now, []byte(body)))
 	return r
 }
@@ -41,7 +41,7 @@ func TestReceiverModes(t *testing.T) {
 	if w := serve(h, signed(t, key, "msg_1")); w.Code != http.StatusUnauthorized {
 		t.Fatalf("no trusted secret yet: %d", w.Code)
 	}
-	if w := serve(h, httptest.NewRequest("POST", "/admin/secret", strings.NewReader(secret))); w.Code != http.StatusNoContent {
+	if w := serve(h, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/admin/secret", strings.NewReader(secret))); w.Code != http.StatusNoContent {
 		t.Fatalf("add secret: %d", w.Code)
 	}
 	tests := []struct {
@@ -53,7 +53,7 @@ func TestReceiverModes(t *testing.T) {
 		{`{"mode":"flaky","fail_rate":0.5}`, 500}, {`{"mode":"flaky","fail_rate":0.1}`, 200},
 	}
 	for _, tt := range tests {
-		if w := serve(h, httptest.NewRequest("POST", "/admin/mode", strings.NewReader(tt.mode))); w.Code != http.StatusNoContent {
+		if w := serve(h, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/admin/mode", strings.NewReader(tt.mode))); w.Code != http.StatusNoContent {
 			t.Fatalf("set %s: %d", tt.mode, w.Code)
 		}
 		w := serve(h, signed(t, key, "msg_1"))
@@ -64,7 +64,7 @@ func TestReceiverModes(t *testing.T) {
 			t.Errorf("Retry-After = %q", w.Header().Get("Retry-After"))
 		}
 	}
-	if w := serve(h, httptest.NewRequest("POST", "/admin/mode", strings.NewReader(`{"mode":"explode"}`))); w.Code != 400 {
+	if w := serve(h, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/admin/mode", strings.NewReader(`{"mode":"explode"}`))); w.Code != 400 {
 		t.Fatalf("bad mode accepted: %d", w.Code)
 	}
 	bad := signed(t, []byte("wrong-key"), "msg_2")
@@ -72,7 +72,7 @@ func TestReceiverModes(t *testing.T) {
 		t.Fatalf("bad signature: %d", w.Code)
 	}
 	var s Stats
-	_ = json.Unmarshal(serve(h, httptest.NewRequest("GET", "/admin/stats", nil)).Body.Bytes(), &s)
+	_ = json.Unmarshal(serve(h, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/admin/stats", nil)).Body.Bytes(), &s)
 	if s.Unique != 1 || s.Rejected != 2 || s.Received != 2+len(tests) {
 		t.Fatalf("stats = %+v", s)
 	}

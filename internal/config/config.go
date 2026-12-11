@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"strconv"
@@ -108,7 +109,7 @@ func Load(lookup LookupFunc) (Config, error) {
 	for _, d := range []struct {
 		name string
 		v    time.Duration
-	}{{"RELAY_ATTEMPT_TIMEOUT", c.AttemptTimeout}, {"RELAY_SOFT_STOP", c.SoftStop}, {"RELAY_REAP_EVERY", c.ReapEvery}, {"RELAY_CLEAN_EVERY", c.CleanEvery}, {"RELAY_RETRY_AFTER_CAP", c.RetryAfterCap}} {
+	}{{"RELAY_ATTEMPT_TIMEOUT", c.AttemptTimeout}, {"RELAY_SOFT_STOP", c.SoftStop}, {"RELAY_REAP_EVERY", c.ReapEvery}, {"RELAY_CLEAN_EVERY", c.CleanEvery}, {"RELAY_RETRY_AFTER_CAP", c.RetryAfterCap}, {"RELAY_RETAIN_SUCCEEDED", c.RetainSucceed}, {"RELAY_RETAIN_DEAD", c.RetainDead}, {"RELAY_DISABLE_AFTER", c.DisableAfter}} {
 		if d.v <= 0 {
 			errs = append(errs, fmt.Errorf("%s must be > 0", d.name))
 		}
@@ -118,7 +119,7 @@ func Load(lookup LookupFunc) (Config, error) {
 			errs = append(errs, fmt.Errorf("RELAY_ROLES: unknown role %q (want api, worker)", r))
 		}
 	}
-	if c.RateLimitRPS <= 0 || c.RateLimitBurst < 1 {
+	if math.IsNaN(c.RateLimitRPS) || math.IsInf(c.RateLimitRPS, 0) || c.RateLimitRPS <= 0 || c.RateLimitBurst < 1 {
 		errs = append(errs, errors.New("RELAY_RATE_LIMIT_RPS must be > 0 and RELAY_RATE_LIMIT_BURST >= 1"))
 	}
 	return c, errors.Join(errs...)
@@ -126,6 +127,14 @@ func Load(lookup LookupFunc) (Config, error) {
 
 // ValidateServe checks what `relay serve` needs beyond Load.
 func (c Config) ValidateServe() error {
+	if c.Roles == "" {
+		return errors.New("RELAY_ROLES must contain api or worker")
+	}
+	for role := range strings.SplitSeq(c.Roles, ",") {
+		if role = strings.TrimSpace(role); role != "api" && role != "worker" {
+			return errors.New("RELAY_ROLES must contain only api or worker")
+		}
+	}
 	if len(c.SecretsKey) != 32 {
 		return errors.New("RELAY_SECRETS_KEY is required: base64 of exactly 32 random bytes")
 	}

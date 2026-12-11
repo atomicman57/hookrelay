@@ -56,7 +56,7 @@ type receiver struct {
 }
 
 func newReceiver(log *slog.Logger) *receiver {
-	return &receiver{mode: Mode{Mode: "ok"}, seen: map[string]int{}, log: log, now: time.Now, randOne: rand.Float64,
+	return &receiver{mode: Mode{Mode: "ok"}, seen: map[string]int{}, log: log, now: time.Now, randOne: rand.Float64, //nolint:gosec // randomness only selects induced demo failures, never keys or IDs
 		sleep: func(d time.Duration, done <-chan struct{}) {
 			select {
 			case <-time.After(d):
@@ -184,7 +184,7 @@ func main() {
 		rc.keys = [][]byte{key}
 	}
 	log.Info("fakereceiver listening", "addr", *addr)
-	srv := &http.Server{Addr: *addr, Handler: rc.routes(), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: *addr, Handler: rc.routes(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 2 * time.Minute, IdleTimeout: time.Minute, MaxHeaderBytes: 32 << 10}
 	if err := srv.ListenAndServe(); err != nil {
 		log.Error("listen", "err", err)
 		os.Exit(1)
