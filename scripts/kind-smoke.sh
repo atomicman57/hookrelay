@@ -87,10 +87,13 @@ until_true() {
   done
 }
 
-api() { curl -fsS --max-time 10 -H "Authorization: Bearer $api_key" -H 'Content-Type: application/json' "$@"; }
+# --fail-with-body: on an HTTP error the API's JSON error ends up in the log.
+api() { curl -sS --fail-with-body --max-time 10 -H "Authorization: Bearer $api_key" -H 'Content-Type: application/json' "$@"; }
 
+# publish N: one message; the Idempotency-Key is unique per tenant and N.
 publish() {
-  api -d "{\"event_type\":\"smoke.test\",\"payload\":{\"n\":$1}}" "$api_url/v1/messages" | jq -er .id
+  api -H "Idempotency-Key: $tenant-$1" -d "{\"event_type\":\"smoke.test\",\"payload\":{\"n\":$1}}" \
+    "$api_url/v1/messages" | jq -er .id
 }
 
 receiver_mode() { curl -fsS --max-time 5 -X POST -d "$1" "$receiver_url/admin/mode"; }
@@ -109,7 +112,6 @@ received_at_least() { (($(receiver_stats | jq -er .received) >= $1)); }
 log "waiting for workloads in namespace $NAMESPACE (timeout $WAIT_TIMEOUT each)"
 k rollout status deployment/postgres --timeout="$WAIT_TIMEOUT"
 k wait --for=condition=complete job/relay-migrate --timeout="$WAIT_TIMEOUT"
-k logs job/relay-migrate
 for d in relay-api relay-worker fakereceiver; do
   k rollout status "deployment/$d" --timeout="$WAIT_TIMEOUT"
 done
