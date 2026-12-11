@@ -1,0 +1,10 @@
+# Copy to backend.tf. Create the bucket (versioned, encrypted, private) first.
+terraform {
+  backend "s3" {
+    bucket       = "<your-terraform-state-bucket>"
+    key          = "hookrelay/demo/terraform.tfstate"
+    region       = "eu-west-2"
+    encrypt      = true
+    use_lockfile = true # S3-native state locking (Terraform >= 1.10)
+  }
+}
