@@ -1,7 +1,5 @@
-# CI per blueprint section 10. lint, test, openapi and docker run today.
-# e2e, kind and terraform are later milestones: present but disabled with `if: false`
-# until the engine loop (step 4), Kustomize manifests (step 11) and a validated
-# Terraform config (step 12) exist.
+# Local checks are implemented; GitHub execution has not been verified.
+# kind and Terraform jobs remain disabled.
 #
 # Hardening TODO before the repo is public: pin every action to a commit SHA.
 name: ci
@@ -95,16 +93,17 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
 
-  # --- later milestones (disabled) ---
-
   e2e:
-    if: false # milestone 6/10: needs the engine loop (TODO(blessing)) and `make e2e` / `make chaos`
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: make up && make e2e && make chaos
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make e2e && make chaos
 
+  # Later milestones remain disabled.
   kind:
     if: false # milestone 11: Kustomize base + kind overlay do not exist yet (deploy/k8s)
     runs-on: ubuntu-latest
