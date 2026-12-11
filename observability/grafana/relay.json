@@ -58,7 +58,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (state) (relay_queue_depth{state=~\"queued|running\"})"
+          "expr": "max by (state) (relay_queue_depth{state=~\"queued|running\"})"
         }
       ]
     },
