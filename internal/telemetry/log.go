@@ -45,4 +45,6 @@ func (h TraceHandler) WithAttrs(as []slog.Attr) slog.Handler {
 }
 
 // WithGroup keeps the decorator when a group is opened.
-func (h TraceHandler) WithGroup(name string) slog.Handler { return TraceHandler{h.Handler.WithGroup(name)} }
+func (h TraceHandler) WithGroup(name string) slog.Handler {
+	return TraceHandler{h.Handler.WithGroup(name)}
+}

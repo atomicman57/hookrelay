@@ -181,7 +181,9 @@ type parser struct {
 	errs []error
 }
 
-func (p *parser) fail(k, v string, err error) { p.errs = append(p.errs, fmt.Errorf("%s=%q: %w", k, v, err)) }
+func (p *parser) fail(k, v string, err error) {
+	p.errs = append(p.errs, fmt.Errorf("%s=%q: %w", k, v, err))
+}
 
 func (p *parser) dur(k string, def time.Duration) time.Duration {
 	v := p.get(k)
