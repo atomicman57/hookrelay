@@ -41,3 +41,31 @@ SELECT * FROM messages WHERE tenant_id = $1 AND idempotency_key = $2;
 
 -- name: GetMessage :one
 SELECT * FROM messages WHERE id = sqlc.arg(id) AND tenant_id = sqlc.arg(tenant_id);
+
+-- name: LockEndpoint :one
+SELECT * FROM endpoints WHERE id = $1 FOR UPDATE;
+
+-- name: LockTenantEndpoint :one
+SELECT * FROM endpoints WHERE id = sqlc.arg(id) AND tenant_id = sqlc.arg(tenant_id) FOR UPDATE;
+
+-- name: SetEndpointDisabled :one
+UPDATE endpoints SET disabled_at = CASE WHEN sqlc.arg(disabled)::boolean THEN now() ELSE NULL END
+WHERE id = sqlc.arg(id) AND tenant_id = sqlc.arg(tenant_id) RETURNING *;
+
+-- name: ArchiveEndpointSecret :exec
+INSERT INTO endpoint_secret_history (endpoint_id, secret, expires_at)
+SELECT id, unnest(secrets), now() + interval '24 hours' FROM endpoints WHERE id = $1;
+
+-- name: RotateEndpointSecret :one
+UPDATE endpoints SET secrets = sqlc.arg(secrets) WHERE id = sqlc.arg(id) AND tenant_id = sqlc.arg(tenant_id) RETURNING *;
+
+-- name: ActiveEndpointSecrets :many
+SELECT secret FROM endpoint_secret_history WHERE endpoint_id = $1 AND expires_at > now() ORDER BY expires_at DESC;
+
+-- name: DeleteExpiredSecrets :execrows
+DELETE FROM endpoint_secret_history WHERE ctid IN
+ (SELECT ctid FROM endpoint_secret_history WHERE expires_at <= now() LIMIT 1000);
+
+-- name: ResetEndpointHealth :exec
+UPDATE endpoints SET disabled_at = NULL, consecutive_failures = 0, circuit_open_until = NULL, first_failure_at = NULL
+WHERE id = sqlc.arg(id) AND tenant_id = sqlc.arg(tenant_id);

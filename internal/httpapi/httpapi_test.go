@@ -147,6 +147,7 @@ func TestRoutesMatchOpenAPI(t *testing.T) {
 // --- database-backed (skipped without Docker / HOOKRELAY_TEST_DSN) ---
 
 type fixture struct {
+	sealer *store.Sealer
 	h      http.Handler
 	key    string
 	tenant uuid.UUID
@@ -164,7 +165,7 @@ func newFixture(t *testing.T, d Deps) fixture {
 	d.Store, d.Sealer = s, sealer
 	key := "test-key-" + uuid.NewString()
 	tenant := testutil.Tenant(t, pool, "acme-"+uuid.NewString()[:6], key)
-	return fixture{h: NewServer(d), key: key, tenant: tenant, s: s}
+	return fixture{h: NewServer(d), key: key, tenant: tenant, s: s, sealer: sealer}
 }
 
 func TestAuthInvalidKey(t *testing.T) {
@@ -280,27 +281,6 @@ func TestInvalidMessages(t *testing.T) {
 	} {
 		if resp, _ := do(t, f.h, "POST", "/v1/messages", f.key, body, idem); resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("%v accepted (%d)", body, resp.StatusCode)
-		}
-	}
-}
-
-func TestNotImplementedRoutes(t *testing.T) {
-	f := newFixture(t, Deps{})
-	ep := testutil.Deliveries(t, f.s.Pool, 1)
-	if _, err := f.s.Pool.Exec(t.Context(), `UPDATE endpoints SET tenant_id=$1 WHERE id=$2`, f.tenant, ep); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.s.Pool.Exec(t.Context(), `UPDATE messages SET tenant_id=$1`, f.tenant); err != nil {
-		t.Fatal(err)
-	}
-	var deliveryID uuid.UUID
-	if err := f.s.Pool.QueryRow(t.Context(), `SELECT id FROM deliveries`).Scan(&deliveryID); err != nil {
-		t.Fatal(err)
-	}
-	id := ep.String()
-	for _, r := range [][2]string{{"PATCH", "/v1/endpoints/" + id}, {"POST", "/v1/endpoints/" + id + "/recover"}, {"GET", "/v1/deliveries"}, {"POST", "/v1/deliveries/" + deliveryID.String() + "/retry"}} {
-		if resp, _ := do(t, f.h, r[0], r[1], f.key, nil, nil); resp.StatusCode != http.StatusNotImplemented {
-			t.Errorf("%s %s = %d, want 501", r[0], r[1], resp.StatusCode)
 		}
 	}
 }

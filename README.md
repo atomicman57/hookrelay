@@ -7,10 +7,9 @@ delivers each message to each matching endpoint with
 `Retry-After` handling, a per-endpoint circuit breaker, SSRF-safe sending and a dead state
 you can replay.
 
-> **Status: scaffold.** The storage layer, signing, API and tooling are implemented and tested.
-> The delivery loop itself (claim → attempt → fenced finish → reap → graceful shutdown)
-> is deliberately stubbed and is being written by hand. Today, published messages are
-> stored and fanned out, but **nothing is delivered yet**. See [Status](#status).
+The engine and tenant API are implemented. Database tests exercise leases, fencing,
+replay budgets and shutdown. `make e2e` and `make chaos` run isolated local Compose
+stacks with signed HTTP delivery. Nothing has been deployed to a cloud account.
 
 ## Why does this exist when River and Svix do?
 
@@ -48,14 +47,14 @@ enough to read in an afternoon. **If you need this in production tomorrow, use R
 | Standard Webhooks signing/verification | Implemented; official test vector + cross-check with the official Go library | `internal/webhook/signature.go` |
 | Status classifier, `Retry-After`, SSRF dial guard, sender | Implemented, table-tested | `internal/webhook` |
 | Retry schedule + jitter, circuit-breaker math | Implemented, table-tested (pure functions) | `internal/engine/retry.go`, `circuit.go` |
-| **Engine loop: claim, attempt, fenced finish, reaper, cleaner, NOTIFY, shutdown** | **Stubbed for Blessing** (`ErrNotImplemented`), 6 ready-to-unskip TDD tests | `internal/engine/engine.go` |
+| **Engine loop: claim, attempt, fenced finish, reaper, cleaner, NOTIFY, shutdown** | Implemented, with race-tested lifecycle and invariant coverage | `internal/engine/engine.go` |
 | REST API: endpoints, messages, health, metrics | Implemented: `POST /v1/endpoints`, `GET /v1/endpoints/{id}`, `POST /v1/messages`, `GET /v1/messages/{id}`, `/healthz`, `/readyz`, `/metrics` | `internal/httpapi` |
-| REST API: PATCH endpoint, recover, list deliveries, retry | Routed, return `501` (queries already exist) | `internal/httpapi/routes.go` |
-| Telemetry: slog + trace ids, OTel setup, 8 metrics | Implemented; spans on API/HTTP client only (no per-attempt spans yet) | `internal/telemetry` |
+| REST API: PATCH endpoint, recover, list deliveries, retry | Implemented, tenant-scoped and contract-tested | `internal/httpapi/routes.go` |
+| Telemetry: slog + trace ids, OTel setup, 8 metrics | Implemented; API/client spans and per-attempt links to submit context | `internal/telemetry` |
 | Fake flaky receiver | Implemented (ok/500/429/slow/410/flaky, verifies signatures) | `cmd/fakereceiver` |
 | Dockerfile, compose, Makefile, CI | Compose configuration and image build checked locally; CI has not run | `deploy/`, `.github/workflows/ci.yml` |
 | Terraform (ECS Fargate, RDS, Secrets Manager, ALB) | Validated locally (`fmt`, `init -backend=false`, `validate`, `tflint`); **never planned or applied** | `infra/terraform` |
-| Kustomize + kind, e2e, chaos, benchmarks, release workflow | Later milestones (blueprint steps 9–13) | – |
+| Kustomize + kind, benchmarks, release workflow | Later milestones (blueprint steps 9–13) | – |
 
 There are no benchmark numbers in this repository yet, and nothing has been deployed.
 
@@ -76,8 +75,7 @@ make down
 `docker compose up --build` from the repo root uses the same stack: the root `compose.yaml` includes
 `deploy/compose.yaml`. `make up-obs` adds Jaeger, Prometheus and Grafana.
 
-Try the API (the worker logs `engine not implemented yet (TODO(blessing))` and stays idle,
-so deliveries remain `queued` until the engine exists):
+Try the API and inspect the receiver's signature-verified delivery counts:
 
 ```sh
 KEY=hr_...   # from make seed
@@ -92,39 +90,25 @@ curl -s localhost:9090/admin/stats
 Database tests can also run against an existing server: `HOOKRELAY_TEST_DSN=postgres://... make test`
 (the role needs `CREATEDB`; each test gets its own database).
 
-## Where to implement the core loop
-
-All of it is in [`internal/engine/engine.go`](internal/engine/engine.go). Each stub returns
-`ErrNotImplemented` and carries a `TODO(blessing)` block with its invariants and blueprint
-references. Suggested order (blueprint build steps 2 and 4):
-
-| # | Function | What it owns | Test to unskip |
-|---|---|---|---|
-| 1 | `Engine.fetchLoop` | claim loop: poll floor ≤ 1 s, NOTIFY wake + 100 ms debounce, claim ≤ free slots, one short statement, no tx during HTTP | `TestEngineClaimNeverDoubleDelivers` (with 2, 3 and 5) |
-| 2 | `Engine.attempt` | load message/endpoint, open secrets, call `Handler` under `AttemptTimeout`, panic → `Retry`, record attempt | `TestEngineHandlerPanicBecomesRetry` |
-| 3 | `Engine.finish` | fenced write (`WHERE id AND attempt AND state='running'`; 0 rows ⇒ discard), `NextRunAt`, dead, 410 disables, `NextCircuit` | `TestEngineFenceDiscardsStaleResult` |
-| 4 | `Engine.reap`, `Engine.every` | requeue expired leases, dead at max attempts, ticker ownership | `TestEngineReaperRecoversCrashedWorker` |
-| 5 | `Engine.Run` | errgroup lifecycle: soft stop → hard stop → release; returns nil on clean shutdown | `TestEngineClaimNeverDoubleDelivers`, `TestEngineShutdownReleasesLeases` |
-| 6 | `Engine.release` | `ReleaseRunning` with `context.WithoutCancel`, attempt−1 | `TestEngineShutdownReleasesLeases` |
-| 7 | `Engine.listen` | dedicated LISTEN connection, coalescing channel, reconnect; nil when `RELAY_NOTIFY=off` | write one (no test yet) |
-| 8 | `Engine.clean` | batched retention deletes for succeeded (24 h) and dead (14 d) | write one (no test yet) |
-| – | all of the above | invariant: every delivery ends terminal; nothing stays running past its lease | `TestEngineInvariantAfterRandomFailures` |
-
-Each engine test has a complete body and starts with `t.Skip("TODO(blessing): ...")`.
-Delete that line, run it red, make it green:
+## End-to-end checks
 
 ```sh
-go test ./internal/engine -run TestEngineClaimNeverDoubleDelivers -race -count=1 -v
-go test ./internal/engine -run TestEngineHandlerPanicBecomesRetry -race -count=1 -v
-go test ./internal/engine -run TestEngineFenceDiscardsStaleResult -race -count=1 -v
-go test ./internal/engine -run TestEngineReaperRecoversCrashedWorker -race -count=1 -v
-go test ./internal/engine -run TestEngineShutdownReleasesLeases -race -count=1 -v
-go test ./internal/engine -run TestEngineInvariantAfterRandomFailures -race -count=1 -v
+make e2e        # signatures, 500/429 retries, Retry-After, dead/retry, circuit, shutdown
+make chaos      # kill -9 a worker mid-batch; verify all messages succeed and report recovery
 ```
 
-`TestRunIsStubbed` fails as soon as `Run` stops returning `ErrNotImplemented`, as a reminder
-to unskip the rest; delete it then. The store-level versions of the claim, fencing and
-reaper tests (the SQL itself) already run for real in `internal/store/store_test.go`.
+Each target builds an image, creates a unique Compose project with random loopback
+ports and its own volume, and removes them on exit. Existing stacks are left running.
+The harness uses short test-only timeouts/schedules. Its circuit scenario advances the
+database cooldown timestamp after observing five real failures, avoiding a minute-long
+sleep. These are correctness checks, not production capacity benchmarks.
+
+Delivery listing accepts `state`, `endpoint_id`, `limit` (1–100, default 100), and
+`cursor` (last delivery UUID). Follow `next_cursor` until absent. Results are ordered
+by UUID and are not a snapshot. `POST /v1/deliveries/{id}/retry` accepts only dead
+rows, preserves the attempt fence and grants a fresh retry budget. Endpoint recovery
+requires RFC3339 `since`, re-enables the endpoint and resets its circuit. See the
+[API contract](api/openapi.yaml) and [runbook](docs/runbook.md).
 
 ## Layout
 
@@ -133,7 +117,7 @@ cmd/relay            single binary: serve | migrate | seed | --version (wiring o
 cmd/fakereceiver     flaky receiver for demos and chaos tests
 internal/config      env -> Config, validation, redacted print
 internal/store       pgx pool, Tx helper, goose migrations, sqlc queries (db/), Publish, Sealer
-internal/engine      Handler/Result types, retry + circuit math, the loop (stubbed)
+internal/engine      Handler/Result types, retry + circuit math, bounded delivery loop
 internal/webhook     Standard Webhooks signing, SSRF-safe sender, status classifier
 internal/httpapi     NewServer(Deps) http.Handler, routes.go, middleware, handlers
 internal/telemetry   slog with trace ids, OpenTelemetry setup, Prometheus metrics
@@ -142,7 +126,7 @@ api/openapi.yaml     API contract (a test keeps it in sync with routes.go)
 deploy/              Dockerfile, compose.yaml
 observability/       Prometheus config, 3 alerts, Grafana dashboard
 infra/terraform/     ECS Fargate + RDS + Secrets Manager + ALB (validated, never applied)
-docs/                architecture, runbook (stub), ADRs
+docs/                architecture, runbook, ADRs
 ```
 
 Dependency rule: `cmd/relay` wires everything; `engine` and `httpapi` import `store`;
@@ -151,7 +135,7 @@ Dependency rule: `cmd/relay` wires everything; `engine` and `httpapi` import `st
 ## Docs
 
 - [Architecture](docs/architecture.md)
-- [Runbook](docs/runbook.md) (stub)
+- [Runbook](docs/runbook.md)
 - ADRs: [0001 Why build HookRelay](docs/adr/0001-why-build-hookrelay.md) ·
   [0002 Leases and fencing](docs/adr/0002-leases-fencing-visibility-timeout.md) ·
   [0003 Postgres-only dispatch](docs/adr/0003-postgres-only-dispatch.md) ·
@@ -182,19 +166,21 @@ choice. Response snippets are limited to 1 KiB and signed header values are reda
 Another 4 KiB is drained at most, within the client timeout, and the body is closed.
 Snippets are untrusted receiver data and must never be logged. URL errors omit the URL.
 
-Foreign resource IDs return 404, including ownership checks on unfinished mutation
+Foreign resource IDs return 404, including ownership checks on mutation
 routes. Worker claim, health, attempt and maintenance queries deliberately span tenants;
 API reads and replay mutations require a tenant. Tenant/endpoint/message deletion uses
 restrictive foreign keys, so deleting a tenant requires an explicit data-retention plan.
-Deleting a delivery cascades to its attempts. No additional indexes were added without
-measured query-plan evidence.
+Deleting a delivery cascades to its attempts. Rotation history has an endpoint/expiry lookup index. Delivery-list and replay
+query plans still need measurement at scale.
 
 Endpoint secrets use AES-256-GCM with fresh nonces. Ciphertexts are not yet bound to
 endpoint/tenant IDs with AAD; that requires coordinating secret creation and engine
 opening, and a versioned migration for existing ciphertexts.
 
-Retry/recover SQL still resets the attempt budget, while the corresponding API routes
-remain 501 for owned resources. Before implementing them, decide how to preserve attempt
-audit history and fencing across reset/release: `(delivery_id, attempt)` is currently
-unique and the attempt counter is also the fencing token. A separate monotonic claim
-version and retry generation may be needed. The engine stubs are unchanged.
+Retry/recover preserves `attempt` and resets `budget_base`; consumed budget is
+`attempt-budget_base`. Replays are audited. Shutdown can decrement only an abandoned,
+unrecorded claim, after its handler has stopped. See ADR-0002 for the precise boundary.
+
+Remaining choices include tenant fairness, single-probe circuits, secret ciphertext AAD,
+a separate insecure-HTTP/private-target flag, an explicit idempotency-retention promise,
+and benchmark-driven storage tuning. CI has not run on GitHub; there is no remote.

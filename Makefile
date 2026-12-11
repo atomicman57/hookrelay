@@ -67,10 +67,10 @@ migrate: ## run migrations against the compose database
 seed: ## create a demo tenant and print its API key once
 	$(COMPOSE) run --rm --entrypoint /relay migrate seed -tenant demo
 
-e2e: ## placeholder: compose up + submit + verified delivery (milestone 6/10)
-	@echo "e2e: not implemented yet (needs the engine loop; see README 'Status')"; exit 1
+e2e: ## isolated compose stack: signatures, retries, replay, circuit and shutdown
+	./scripts/integration.sh e2e
 
-chaos: ## placeholder: kill -9 a worker mid-batch and assert invariants (milestone 10)
-	@echo "chaos: not implemented yet (needs the engine loop; see README 'Status')"; exit 1
+chaos: ## isolated compose stack: kill -9 worker and verify lease recovery
+	./scripts/integration.sh chaos
 
 check: vet lint tidy-check generate-check test ## everything CI's lint+test jobs run

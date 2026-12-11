@@ -97,13 +97,6 @@ func readyz(d Deps) http.Handler {
 	})
 }
 
-func notImplemented(what string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		// Planned build step 7 (blueprint 11): circuit breaker wired into claim + retry/recover endpoints.
-		writeError(w, http.StatusNotImplemented, "not_implemented", what+": not implemented yet")
-	})
-}
-
 // --- endpoints ---
 
 type endpointIn struct {
@@ -115,7 +108,7 @@ type endpointOut struct {
 	ID                  uuid.UUID  `json:"id"`
 	URL                 string     `json:"url"`
 	EventTypes          []string   `json:"event_types"`
-	Secret              string     `json:"secret,omitempty"` // only on create
+	Secret              string     `json:"secret,omitempty"` // only on create or rotation
 	Disabled            bool       `json:"disabled"`
 	ConsecutiveFailures int32      `json:"consecutive_failures"`
 	CircuitOpenUntil    *time.Time `json:"circuit_open_until,omitempty"`

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"sync"
@@ -21,7 +22,7 @@ import (
 func TestMain(m *testing.M) { testutil.Main(m) }
 
 // Smoke test of the real binary wiring: migrate, seed, serve, publish, shut down.
-// The engine is a stub today, so the delivery stays queued and the API keeps serving.
+// The worker sends to a local receiver and shutdown drains its work.
 func TestServeSmoke(t *testing.T) {
 	dsn := testutil.NewDSN(t)
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -34,10 +35,13 @@ func TestServeSmoke(t *testing.T) {
 	t.Setenv("RELAY_HTTP_ADDR", addr)
 	t.Setenv("RELAY_SECRETS_KEY", "aG9va3JlbGF5LWRldi1vbmx5LW5vdC1hLXNlY3JldCE=")
 	t.Setenv("RELAY_LOG_LEVEL", "error")
+	t.Setenv("RELAY_ALLOW_INSECURE_TARGETS", "true")
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	t.Cleanup(receiver.Close)
 	ctx := t.Context()
 
 	var out bytes.Buffer
-	if err := run(ctx, []string{"migrate", "up"}, &out); err != nil || !strings.Contains(out.String(), "[1]") {
+	if err := run(ctx, []string{"migrate", "up"}, &out); err != nil || !strings.Contains(out.String(), "[1 2]") {
 		t.Fatalf("migrate: %v %s", err, out.String())
 	}
 	out.Reset()
@@ -108,7 +112,7 @@ func TestServeSmoke(t *testing.T) {
 		_ = json.NewDecoder(resp.Body).Decode(&m)
 		return resp.StatusCode, m
 	}
-	if code, _ := call("POST", "/v1/endpoints", map[string]any{"url": "https://example.com/hook"}, nil); code != 201 {
+	if code, _ := call("POST", "/v1/endpoints", map[string]any{"url": receiver.URL}, nil); code != 201 {
 		t.Fatalf("create endpoint = %d", code)
 	}
 	code, msg := call("POST", "/v1/messages", map[string]any{"event_type": "smoke", "payload": map[string]any{"ok": true}}, map[string]string{"Idempotency-Key": "smoke-1"})
@@ -120,14 +124,26 @@ func TestServeSmoke(t *testing.T) {
 	if code != 200 || len(ds) != 1 {
 		t.Fatalf("get message = %d %v", code, got)
 	}
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		_, got := call("GET", fmt.Sprintf("/v1/messages/%v", msg["id"]), nil, nil)
+		deliveries := got["deliveries"].([]any)
+		if deliveries[0].(map[string]any)["state"] == "succeeded" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("worker did not deliver")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	resp, err := get("/metrics")
 	if err != nil {
 		t.Fatal(err)
 	}
 	metrics, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if !strings.Contains(string(metrics), `relay_queue_depth{state="queued"} 1`) {
-		t.Fatalf("metrics should show one queued delivery:\n%s", metrics)
+	if !strings.Contains(string(metrics), `relay_queue_depth{state="succeeded"} 1`) {
+		t.Fatalf("metrics: %s", metrics)
 	}
 
 	stop()

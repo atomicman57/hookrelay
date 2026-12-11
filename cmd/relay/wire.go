@@ -15,19 +15,13 @@ import (
 	"github.com/atomicman57/hookrelay/internal/telemetry"
 )
 
-// runWorker runs the engine. While the engine loop is still a stub (TODO(blessing))
-// it logs that clearly and returns nil, so the API role in the same process keeps serving.
-func runWorker(ctx context.Context, log *slog.Logger, run func(context.Context) error) error {
+// runWorker propagates real engine failures to the process owner.
+func runWorker(ctx context.Context, _ *slog.Logger, run func(context.Context) error) error {
 	err := run(ctx)
-	switch {
-	case errors.Is(err, engine.ErrNotImplemented):
-		log.Warn("engine not implemented yet (TODO(blessing)): worker role is idle, API keeps serving")
+	if errors.Is(err, context.Canceled) {
 		return nil
-	case err == nil, errors.Is(err, context.Canceled):
-		return nil
-	default:
-		return err
 	}
+	return err
 }
 
 func engineConfig(c config.Config) engine.Config {

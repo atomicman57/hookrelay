@@ -5,7 +5,6 @@ info:
   description: |
     Signed webhook delivery (Standard Webhooks v1) on Postgres.
     Delivery is at-least-once and unordered; receivers dedupe on `webhook-id`.
-    Routes marked "501 today" are in the router but not implemented yet.
   license:
     name: MIT
 servers:
@@ -62,38 +61,44 @@ paths:
         "404": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
     patch:
-      summary: Enable/disable or rotate the secret (501 today)
+      summary: Enable/disable or rotate the secret
       requestBody:
+        required: true
         content:
           application/json:
             schema:
               type: object
+              minProperties: 1
+              additionalProperties: false
               properties:
                 disabled: { type: boolean }
-                rotate_secret: { type: boolean, description: Old secret keeps signing for 24h }
+                rotate_secret: { type: boolean, description: Old secret keeps signing for 24h. At most 16 unexpired secrets; further rotation returns 409. }
       responses:
+        "409": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "415": { $ref: "#/components/responses/Error" }
+        "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Endpoint" } } } }
         "401": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
-        "501": { $ref: "#/components/responses/Error" }
   /v1/endpoints/{id}/recover:
     parameters:
       - { $ref: "#/components/parameters/Id" }
     post:
-      summary: Re-queue every delivery to this endpoint that died since a time (501 today)
+      summary: Re-queue dead deliveries since a time, re-enable the endpoint and reset its circuit
       parameters:
         - { name: since, in: query, required: true, schema: { type: string, format: date-time } }
       responses:
+        "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
-        "202": { description: Re-queued, content: { application/json: { schema: { type: object, properties: { requeued: { type: integer } } } } } }
+        "202": { description: Re-queued, content: { application/json: { schema: { type: object, required: [requeued], properties: { requeued: { type: integer } } } } } }
         "401": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
-        "501": { $ref: "#/components/responses/Error" }
   /v1/messages:
     post:
       summary: Publish a message; fans out to matching endpoints in one transaction
@@ -133,30 +138,34 @@ paths:
         "429": { $ref: "#/components/responses/Error" }
   /v1/deliveries:
     get:
-      summary: Inspect deliveries, e.g. ?state=dead&endpoint_id=... (501 today)
+      summary: Inspect tenant deliveries in UUID order with cursor pagination
       parameters:
         - { name: state, in: query, schema: { $ref: "#/components/schemas/DeliveryState" } }
         - { name: endpoint_id, in: query, schema: { type: string, format: uuid } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 100 } }
+        - { name: cursor, in: query, description: Last delivery UUID from the previous page. No snapshot is retained., schema: { type: string, format: uuid } }
       responses:
-        "200": { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: "#/components/schemas/Delivery" } } } } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "400": { $ref: "#/components/responses/Error" }
+        "200": { description: OK, content: { application/json: { schema: { type: object, required: [data], properties: { next_cursor: { type: string, format: uuid }, data: { type: array, items: { $ref: "#/components/schemas/Delivery" } } } } } } }
         "401": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
-        "501": { $ref: "#/components/responses/Error" }
   /v1/deliveries/{id}/retry:
     parameters:
       - { $ref: "#/components/parameters/Id" }
     post:
-      summary: Move a dead delivery back to queued (same row, audited) (501 today)
+      summary: Move a dead delivery back to queued (same row, audited)
       responses:
+        "409": { $ref: "#/components/responses/Error" }
+        "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "202": { description: Re-queued, content: { application/json: { schema: { $ref: "#/components/schemas/Delivery" } } } }
         "401": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
-        "501": { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
     apiKey:
@@ -204,7 +213,7 @@ components:
         id: { type: string, format: uuid }
         url: { type: string }
         event_types: { type: array, items: { type: string } }
-        secret: { type: string, description: "whsec_<base64>; only present in the create response" }
+        secret: { type: string, description: "whsec_<base64>; only present in create and rotate responses" }
         disabled: { type: boolean }
         consecutive_failures: { type: integer }
         circuit_open_until: { type: string, format: date-time }

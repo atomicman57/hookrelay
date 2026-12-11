@@ -74,7 +74,18 @@ func TestDeploymentArtifacts(t *testing.T) {
 				t.Errorf("%s has unknown env %s", service, key)
 			}
 		}
-		c, err := Load(env(cfg.Environment))
+		defaults := make(map[string]string, len(cfg.Environment))
+		for key, value := range cfg.Environment {
+			if strings.HasPrefix(value, "${") && strings.HasSuffix(value, "}") {
+				_, fallback, ok := strings.Cut(value[2:len(value)-1], ":-")
+				if !ok {
+					t.Fatalf("%s has no compose default", key)
+				}
+				value = fallback
+			}
+			defaults[key] = value
+		}
+		c, err := Load(env(defaults))
 		if err != nil {
 			t.Errorf("%s config: %v", service, err)
 		}

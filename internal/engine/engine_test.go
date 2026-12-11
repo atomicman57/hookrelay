@@ -1,31 +1,23 @@
 package engine_test
 
-// Blessing's TDD loop for the engine (blueprint 7.4, build step 4).
-//
-// Every test below has a complete body against the real store (Testcontainers
-// Postgres). Each starts with t.Skip: delete that line when you implement the
-// step it names, run it red, make it green:
-//
-//	go test ./internal/engine -run TestEngineClaimNeverDoubleDelivers -race -count=1 -v
-//
-// The store-level versions of tests 1-3 (the SQL itself) already run for real in
-// internal/store/store_test.go.
-
 import (
 	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/atomicman57/hookrelay/internal/engine"
 	"github.com/atomicman57/hookrelay/internal/store"
+	"github.com/atomicman57/hookrelay/internal/store/db"
 	"github.com/atomicman57/hookrelay/internal/testutil"
 )
 
@@ -98,7 +90,6 @@ func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool)
 // TDD test (1): concurrent engines never deliver the same claim twice.
 // Step: fetchLoop + attempt + finish (Succeeded path).
 func TestEngineClaimNeverDoubleDelivers(t *testing.T) {
-	t.Skip("TODO(blessing): unskip after implementing Run/fetchLoop/attempt/finish (blueprint 7.3b)")
 	pool := testutil.NewPool(t)
 	const n = 500
 	testutil.Deliveries(t, pool, n)
@@ -133,7 +124,6 @@ func TestEngineClaimNeverDoubleDelivers(t *testing.T) {
 // "success" must be discarded by the fenced UPDATE.
 // Step: finish (fencing) + reap.
 func TestEngineFenceDiscardsStaleResult(t *testing.T) {
-	t.Skip("TODO(blessing): unskip after implementing finish fencing + reap (blueprint 6, ADR-0002)")
 	pool := testutil.NewPool(t)
 	testutil.Deliveries(t, pool, 1)
 	cfg := fastConfig("w1")
@@ -191,13 +181,12 @@ func TestEngineFenceDiscardsStaleResult(t *testing.T) {
 // that already used their whole budget.
 // Step: reap + every.
 func TestEngineReaperRecoversCrashedWorker(t *testing.T) {
-	t.Skip("TODO(blessing): unskip after implementing reap/every (blueprint 6 ReapExpired)")
 	pool := testutil.NewPool(t)
 	s := store.New(pool)
 	testutil.Deliveries(t, pool, 10)
 	ctx := t.Context()
 	// A worker claims everything and dies (kill -9): leases are left behind.
-	claimed, err := s.Claim(ctx, "crashed-worker", 10, time.Minute)
+	claimed, err := s.Claim(ctx, "crashed-worker", 10, time.Minute, 100)
 	if err != nil || len(claimed) != 10 {
 		t.Fatalf("claim: %d %v", len(claimed), err)
 	}
@@ -226,7 +215,6 @@ func TestEngineReaperRecoversCrashedWorker(t *testing.T) {
 // returns before the hard deadline.
 // Step: Run shutdown ordering + release.
 func TestEngineShutdownReleasesLeases(t *testing.T) {
-	t.Skip("TODO(blessing): unskip after implementing shutdown + release (blueprint 7.3c)")
 	pool := testutil.NewPool(t)
 	const n = 20
 	testutil.Deliveries(t, pool, n)
@@ -254,6 +242,10 @@ func TestEngineShutdownReleasesLeases(t *testing.T) {
 		count(*) FILTER (WHERE NOT (state='queued' AND attempt=0)) FROM deliveries`).Scan(&queued0, &other); err != nil {
 		t.Fatal(err)
 	}
+	var recorded int
+	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM delivery_attempts`).Scan(&recorded); err != nil || recorded != 0 {
+		t.Fatalf("hard stop recorded %d attempts: %v", recorded, err)
+	}
 	if queued0 != n || other != 0 {
 		t.Fatalf("after shutdown: %d released with attempt-1, %d in another state (want %d, 0)", queued0, other, n)
 	}
@@ -262,7 +254,6 @@ func TestEngineShutdownReleasesLeases(t *testing.T) {
 // TDD test (5): a panicking handler becomes a Retry, not a crash.
 // Step: attempt (recover) + finish (Retry path).
 func TestEngineHandlerPanicBecomesRetry(t *testing.T) {
-	t.Skip("TODO(blessing): unskip after implementing panic recovery in attempt (blueprint 7.3)")
 	pool := testutil.NewPool(t)
 	testutil.Deliveries(t, pool, 1)
 	h := engine.HandlerFunc(func(_ context.Context, d engine.Delivery) engine.Result {
@@ -297,7 +288,6 @@ func TestEngineHandlerPanicBecomesRetry(t *testing.T) {
 // terminal (succeeded|dead) and nothing is running.
 // Step: everything above together.
 func TestEngineInvariantAfterRandomFailures(t *testing.T) {
-	t.Skip("TODO(blessing): unskip after steps 1-5 pass (blueprint 7.4 invariant test)")
 	pool := testutil.NewPool(t)
 	s := store.New(pool)
 	ctx := t.Context()
@@ -314,7 +304,7 @@ func TestEngineInvariantAfterRandomFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A crashed worker holds 20 leases that nobody will ever finish.
-	if _, err := s.Claim(ctx, "crashed", 20, 200*time.Millisecond); err != nil {
+	if _, err := s.Claim(ctx, "crashed", 20, 200*time.Millisecond, 100); err != nil {
 		t.Fatal(err)
 	}
 
@@ -398,11 +388,247 @@ func TestEngineInvariantAfterRandomFailures(t *testing.T) {
 	}
 }
 
-// TestRunIsStubbed documents today's state and fails loudly once Run is
-// implemented, as a reminder to unskip the tests above. Delete it then.
-func TestRunIsStubbed(t *testing.T) {
+func TestRunAlreadyCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
 	e := engine.New(engine.Config{}, nil, nil, identity, nil, nil)
-	if err := e.Run(t.Context()); !errors.Is(err, engine.ErrNotImplemented) {
-		t.Fatalf("Run = %v; engine looks implemented: unskip the TDD tests in this file and delete TestRunIsStubbed", err)
+	if err := e.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEngineConcurrencyAndSoftDrain(t *testing.T) {
+	pool := testutil.NewPool(t)
+	testutil.Deliveries(t, pool, 20)
+	cfg := fastConfig("bounded")
+	cfg.Concurrency = 3
+	cfg.SoftStop = 2 * time.Second
+	var active, peak atomic.Int32
+	entered := make(chan struct{}, 20)
+	allow := make(chan struct{})
+	var once sync.Once
+	defer once.Do(func() { close(allow) })
+	r := start(t, pool, cfg, engine.HandlerFunc(func(ctx context.Context, _ engine.Delivery) engine.Result {
+		n := active.Add(1)
+		defer active.Add(-1)
+		for old := peak.Load(); n > old; old = peak.Load() {
+			if peak.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		entered <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return engine.Result{Outcome: engine.Retry}
+		case <-allow:
+		}
+		return engine.Result{Outcome: engine.Succeeded}
+	}))
+	for range 3 {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("no work")
+		}
+	}
+	r.cancel()
+	once.Do(func() { close(allow) })
+	r.stop(t, 5*time.Second)
+	if peak.Load() > 3 {
+		t.Fatalf("peak=%d", peak.Load())
+	}
+	counts := testutil.StateCounts(t, pool)
+	if counts["succeeded"] != 3 || counts["running"] != 0 {
+		t.Fatalf("drain %v", counts)
+	}
+}
+
+func TestEngineFreshReplayBudgetAndHistory(t *testing.T) {
+	pool := testutil.NewPool(t)
+	ep := testutil.Deliveries(t, pool, 1)
+	cfg := fastConfig("budget")
+	cfg.Schedule = []time.Duration{0, 10 * time.Millisecond}
+	r := start(t, pool, cfg, engine.HandlerFunc(func(context.Context, engine.Delivery) engine.Result {
+		return engine.Result{Outcome: engine.Retry, StatusCode: 503}
+	}))
+	waitFor(t, 5*time.Second, "first budget exhausted", func() bool { return testutil.StateCounts(t, pool)["dead"] == 1 })
+	r.stop(t, 5*time.Second)
+	s := store.New(pool)
+	ctx := t.Context()
+	var id, tenant uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT d.id,e.tenant_id FROM deliveries d JOIN endpoints e ON e.id=d.endpoint_id`).Scan(&id, &tenant); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.Q.RetryDeadDelivery(ctx, db.RetryDeadDeliveryParams{ID: id, TenantID: tenant}); err != nil || n != 1 {
+		t.Fatalf("retry %d %v", n, err)
+	}
+	// One retry remains after the first new claim, independent of lifetime history.
+	var observed atomic.Int32
+	r = start(t, pool, cfg, engine.HandlerFunc(func(_ context.Context, d engine.Delivery) engine.Result {
+		observed.Add(1)
+		if d.Attempt == 3 {
+			return engine.Result{Outcome: engine.Retry}
+		}
+		return engine.Result{Outcome: engine.Succeeded}
+	}))
+	waitFor(t, 5*time.Second, "replayed delivery succeeded", func() bool { return testutil.StateCounts(t, pool)["succeeded"] == 1 })
+	r.stop(t, 5*time.Second)
+	var attempts, audits int
+	if err := pool.QueryRow(ctx, `SELECT count(*),count(DISTINCT attempt) FROM delivery_attempts`).Scan(&attempts, &audits); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 4 || audits != 4 || observed.Load() != 2 {
+		t.Fatalf("history %d distinct %d replay calls %d", attempts, audits, observed.Load())
+	}
+	endpoint, err := s.Q.GetEndpointByID(ctx, ep)
+	if err != nil || endpoint.ConsecutiveFailures != 0 {
+		t.Fatalf("health %v %v", endpoint, err)
+	}
+}
+
+func TestEngineRetryAfterCircuitAndGone(t *testing.T) {
+	pool := testutil.NewPool(t)
+	ep := testutil.Deliveries(t, pool, 1)
+	cfg := fastConfig("circuit")
+	cfg.RetryAfterCap = time.Second
+	var calls atomic.Int32
+	r := start(t, pool, cfg, engine.HandlerFunc(func(context.Context, engine.Delivery) engine.Result {
+		if calls.Add(1) == 1 {
+			return engine.Result{Outcome: engine.Retry, StatusCode: 429, RetryAfter: 10 * time.Second}
+		}
+		return engine.Result{Outcome: engine.Permanent, StatusCode: 410}
+	}))
+	waitFor(t, 5*time.Second, "retry scheduled", func() bool {
+		var n int
+		err := pool.QueryRow(t.Context(), `SELECT count(*) FROM deliveries WHERE state='queued' AND attempt=1 AND run_at > now()+interval '500 milliseconds'`).Scan(&n)
+		return err == nil && n == 1
+	})
+	if _, err := pool.Exec(t.Context(), `UPDATE endpoints SET consecutive_failures=4,first_failure_at=now()-interval '1 hour' WHERE id=$1`, ep); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "410 dead", func() bool { return testutil.StateCounts(t, pool)["dead"] == 1 })
+	r.stop(t, 5*time.Second)
+	endpoint, err := store.New(pool).Q.GetEndpointByID(t.Context(), ep)
+	if err != nil || endpoint.DisabledAt == nil || endpoint.CircuitOpenUntil == nil || endpoint.ConsecutiveFailures != 5 {
+		t.Fatalf("endpoint %#v %v", endpoint, err)
+	}
+}
+
+func TestEngineCircuitBlocksThenRecovers(t *testing.T) {
+	pool := testutil.NewPool(t)
+	ep := testutil.Deliveries(t, pool, 1)
+	if _, err := pool.Exec(t.Context(), `UPDATE endpoints SET consecutive_failures=5,circuit_open_until=now()+interval '1 hour',first_failure_at=now()-interval '1 hour'`); err != nil {
+		t.Fatal(err)
+	}
+	s := store.New(pool)
+	if rows, err := s.Claim(t.Context(), "blocked", 1, time.Second, 100); err != nil || len(rows) != 0 {
+		t.Fatalf("open circuit claimed %v %v", rows, err)
+	}
+	r := start(t, pool, fastConfig("probe"), engine.HandlerFunc(func(context.Context, engine.Delivery) engine.Result { return engine.Result{Outcome: engine.Succeeded} }))
+	if _, err := pool.Exec(t.Context(), `UPDATE endpoints SET circuit_open_until=now()-interval '1 second'`); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "probe closed circuit", func() bool {
+		e, err := s.Q.GetEndpointByID(t.Context(), ep)
+		return err == nil && e.ConsecutiveFailures == 0 && e.CircuitOpenUntil == nil && e.FirstFailureAt == nil
+	})
+	r.stop(t, 5*time.Second)
+}
+
+func TestEngineCleanerAndListenerReconnect(t *testing.T) {
+	pool := testutil.NewPool(t)
+	testutil.Deliveries(t, pool, 2)
+	if _, err := pool.Exec(t.Context(), `UPDATE deliveries SET state='succeeded',finished_at=now()-interval '30 days'; UPDATE messages SET created_at=now()-interval '30 days'`); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fastConfig("maintenance")
+	cfg.Notify = true
+	cfg.CleanEvery = 20 * time.Millisecond
+	r := start(t, pool, cfg, engine.HandlerFunc(func(context.Context, engine.Delivery) engine.Result { return engine.Result{Outcome: engine.Succeeded} }))
+	waitFor(t, 5*time.Second, "retention removed messages", func() bool {
+		var n int
+		err := pool.QueryRow(t.Context(), `SELECT count(*) FROM messages`).Scan(&n)
+		return err == nil && n == 0
+	})
+	var pid int
+	waitFor(t, 5*time.Second, "dedicated listener", func() bool {
+		return pool.QueryRow(t.Context(), `SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND query='LISTEN relay' AND state='idle' LIMIT 1`).Scan(&pid) == nil
+	})
+	if _, err := pool.Exec(t.Context(), `SELECT pg_terminate_backend($1)`, pid); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "listener reconnected", func() bool {
+		var n int
+		err := pool.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND query='LISTEN relay' AND state='idle' AND pid<>$1`, pid).Scan(&n)
+		return err == nil && n > 0
+	})
+	r.stop(t, 5*time.Second)
+}
+
+func TestEngineCompletionProtectsClaimWhileHealthIsContended(t *testing.T) {
+	pool := testutil.NewPool(t)
+	ep := testutil.Deliveries(t, pool, 1)
+	ctx := t.Context()
+	blocker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback(ctx) }()
+	if _, err := blocker.Exec(ctx, `SELECT id FROM endpoints WHERE id=$1 FOR UPDATE`, ep); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fastConfig("contended")
+	cfg.Lease = 200 * time.Millisecond
+	cfg.ReapEvery = time.Hour
+	var calls atomic.Int32
+	r := start(t, pool, cfg, engine.HandlerFunc(func(context.Context, engine.Delivery) engine.Result {
+		calls.Add(1)
+		return engine.Result{Outcome: engine.Succeeded}
+	}))
+	waitFor(t, 5*time.Second, "completion waiting on endpoint health", func() bool {
+		var n int
+		err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%name: LockEndpoint :one%'`).Scan(&n)
+		return err == nil && n > 0
+	})
+	waitFor(t, 5*time.Second, "lease expired during completion", func() bool {
+		var expired bool
+		err := pool.QueryRow(ctx, `SELECT lease_expires_at<now() FROM deliveries`).Scan(&expired)
+		return err == nil && expired
+	})
+	rows, err := store.New(pool).Reap(ctx, 3)
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("reaper stole completing claim: %v %v", rows, err)
+	}
+	if err := blocker.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "completion committed", func() bool { return testutil.StateCounts(t, pool)["succeeded"] == 1 })
+	r.stop(t, 5*time.Second)
+	if calls.Load() != 1 {
+		t.Fatalf("handler calls=%d", calls.Load())
+	}
+}
+
+type snippetError string
+
+func (snippetError) Error() string             { return "receiver failure" }
+func (s snippetError) ResponseSnippet() string { return string(s) }
+
+func TestEngineAuditsBoundedReceiverSnippet(t *testing.T) {
+	pool := testutil.NewPool(t)
+	testutil.Deliveries(t, pool, 1)
+	cfg := fastConfig("snippet")
+	cfg.Schedule = []time.Duration{0}
+	r := start(t, pool, cfg, engine.HandlerFunc(func(context.Context, engine.Delivery) engine.Result {
+		return engine.Result{Outcome: engine.Retry, StatusCode: 503, Err: snippetError(strings.Repeat("\x00\xff", 2000))}
+	}))
+	waitFor(t, 5*time.Second, "snippet committed", func() bool { return testutil.StateCounts(t, pool)["dead"] == 1 })
+	r.stop(t, 5*time.Second)
+	var snippet string
+	if err := pool.QueryRow(t.Context(), `SELECT response_snippet FROM delivery_attempts`).Scan(&snippet); err != nil {
+		t.Fatal(err)
+	}
+	if len(snippet) == 0 || len(snippet) > 1024 || !utf8.ValidString(snippet) || strings.ContainsRune(snippet, 0) {
+		t.Fatal("invalid audit snippet")
 	}
 }

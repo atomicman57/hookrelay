@@ -13,6 +13,14 @@ x-relay-env: &relay-env
   # The fake receiver is plain http on a private Docker network.
   RELAY_ALLOW_INSECURE_TARGETS: "true"
   RELAY_LOG_LEVEL: info
+  RELAY_CONCURRENCY: ${RELAY_CONCURRENCY:-16}
+  RELAY_ATTEMPT_TIMEOUT: ${RELAY_ATTEMPT_TIMEOUT:-15s}
+  RELAY_SOFT_STOP: ${RELAY_SOFT_STOP:-20s}
+  RELAY_REAP_EVERY: ${RELAY_REAP_EVERY:-10s}
+  RELAY_POLL_INTERVAL: ${RELAY_POLL_INTERVAL:-1s}
+  RELAY_RETRY_SCHEDULE: ${RELAY_RETRY_SCHEDULE:-0s,5s,5m,30m,2h,5h,10h,14h,20h,24h}
+  RELAY_RATE_LIMIT_RPS: ${RELAY_RATE_LIMIT_RPS:-50}
+  RELAY_RATE_LIMIT_BURST: ${RELAY_RATE_LIMIT_BURST:-100}
   OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
 
 x-relay-build: &relay-build
@@ -28,7 +36,7 @@ services:
       POSTGRES_USER: relay
       POSTGRES_PASSWORD: relay-local-dev
       POSTGRES_DB: relay
-    ports: ["127.0.0.1:5432:5432"]
+    ports: ["127.0.0.1:${RELAY_POSTGRES_PORT:-5432}:5432"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U relay -d relay"]
       interval: 2s
@@ -51,7 +59,7 @@ services:
     environment:
       <<: *relay-env
       RELAY_WORKER_ID: relay-0
-    ports: ["8080:8080"]
+    ports: ["127.0.0.1:${RELAY_API_PORT:-8080}:8080"]
     depends_on:
       migrate: { condition: service_completed_successfully }
     healthcheck:
@@ -80,7 +88,7 @@ services:
     image: hookrelay:${VERSION:-dev}
     entrypoint: ["/fakereceiver"]
     command: ["-addr", ":9090"]
-    ports: ["127.0.0.1:9090:9090"]
+    ports: ["127.0.0.1:${RELAY_RECEIVER_PORT:-9090}:9090"]
     depends_on:
       migrate: { condition: service_completed_successfully }
 

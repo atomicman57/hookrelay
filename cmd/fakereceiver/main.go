@@ -37,10 +37,11 @@ type Mode struct {
 
 // Stats is returned by GET /admin/stats.
 type Stats struct {
-	Mode     Mode `json:"mode"`
-	Received int  `json:"received"`
-	Unique   int  `json:"unique_webhook_ids"`
-	Rejected int  `json:"rejected_signatures"`
+	Mode       Mode           `json:"mode"`
+	Received   int            `json:"received"`
+	Unique     int            `json:"unique_webhook_ids"`
+	Rejected   int            `json:"rejected_signatures"`
+	Successful map[string]int `json:"successful_deliveries"`
 }
 
 type receiver struct {
@@ -56,7 +57,7 @@ type receiver struct {
 }
 
 func newReceiver(log *slog.Logger) *receiver {
-	return &receiver{mode: Mode{Mode: "ok"}, seen: map[string]int{}, log: log, now: time.Now, randOne: rand.Float64, //nolint:gosec // randomness only selects induced demo failures, never keys or IDs
+	return &receiver{mode: Mode{Mode: "ok"}, seen: map[string]int{}, stats: Stats{Successful: map[string]int{}}, log: log, now: time.Now, randOne: rand.Float64, //nolint:gosec // randomness only selects induced demo failures, never keys or IDs
 		sleep: func(d time.Duration, done <-chan struct{}) {
 			select {
 			case <-time.After(d):
@@ -111,6 +112,10 @@ func (rc *receiver) getStats(w http.ResponseWriter, _ *http.Request) {
 	rc.mu.Lock()
 	s := rc.stats
 	s.Mode, s.Unique = rc.mode, len(rc.seen)
+	s.Successful = make(map[string]int, len(rc.stats.Successful))
+	for id, n := range rc.stats.Successful {
+		s.Successful[id] = n
+	}
 	rc.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(s)
@@ -151,16 +156,26 @@ func (rc *receiver) hook(w http.ResponseWriter, r *http.Request) {
 	case "slow":
 		d, _ := time.ParseDuration(cmpOr(mode.Delay, "20s"))
 		rc.sleep(d, r.Context().Done())
-		w.WriteHeader(http.StatusOK)
+		rc.succeed(w, r)
 	case "flaky":
 		if rc.randOne() < mode.FailRate {
 			http.Error(w, "flaky failure", http.StatusInternalServerError)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
+		rc.succeed(w, r)
 	default:
-		w.WriteHeader(http.StatusOK)
+		rc.succeed(w, r)
 	}
+}
+
+func (rc *receiver) succeed(w http.ResponseWriter, r *http.Request) {
+	if r.Context().Err() != nil {
+		return
+	}
+	rc.mu.Lock()
+	rc.stats.Successful[r.Header.Get(webhook.HeaderID)]++
+	rc.mu.Unlock()
+	w.WriteHeader(http.StatusOK)
 }
 
 func cmpOr(v, def string) string {

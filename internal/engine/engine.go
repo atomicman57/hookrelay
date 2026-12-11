@@ -2,8 +2,21 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
+	"strings"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/atomicman57/hookrelay/internal/store"
 	"github.com/atomicman57/hookrelay/internal/store/db"
@@ -53,6 +66,11 @@ func (c Config) withDefaults() Config {
 	if len(c.Schedule) == 0 {
 		c.Schedule = DefaultSchedule
 	}
+	c.PollInterval = min(c.PollInterval, time.Second)
+	if c.WorkerID == "" {
+		c.WorkerID = uuid.NewString()
+	}
+	c.Schedule = append([]time.Duration(nil), c.Schedule...)
 	return c
 }
 
@@ -74,157 +92,393 @@ func New(cfg Config, s *store.Store, h Handler, open func([]byte) ([]byte, error
 	if obs == nil {
 		obs = nopObserver{}
 	}
-	return &Engine{cfg: cfg.withDefaults(), store: s, handler: h, open: open, log: log, obs: obs}
+	cfg = cfg.withDefaults()
+	return &Engine{cfg: cfg, store: s, handler: h, open: open, log: log.With("component", "engine", "worker_id", cfg.WorkerID), obs: obs}
 }
 
 // Config returns the effective (defaulted) configuration.
-func (e *Engine) Config() Config { return e.cfg }
+func (e *Engine) Config() Config {
+	cfg := e.cfg
+	cfg.Schedule = append([]time.Duration(nil), cfg.Schedule...)
+	return cfg
+}
 
-// Run starts the worker and blocks until ctx is cancelled and shutdown completes.
-//
-// TODO(blessing): implement (blueprint 7.3b, build step 4). Shape:
-//
-//	g, gctx := errgroup.WithContext(...)   // every goroutine has an owner (g) and an exit (ctx)
-//	wake := e.listen(gctx)                  // nil-safe if Notify is off
-//	g.Go(fetchLoop) ; g.Go(every(ReapEvery, reap)) ; g.Go(every(CleanEvery, clean))
-//	return g.Wait()
-//
-// Invariants:
-//   - Claiming stops the moment ctx is cancelled (SIGTERM); /readyz flips to 503 elsewhere.
-//   - Attempts run on a separate "work" context that is NOT ctx: in-flight attempts get
-//     SoftStop to finish after ctx is cancelled, then their contexts are cancelled (hard stop).
-//   - After the hard stop, call e.release with context.WithoutCancel so the UPDATE still runs.
-//   - An attempt cut off by the hard stop is NOT finished as Retry: skip finish and leave
-//     the row running so release returns it with attempt-1 (TDD test 4 asserts attempt=0).
-//   - Run must return before SoftStop + ReleaseTimeout + a small margin. Never block forever.
-//     It returns nil on a clean shutdown (ctx cancelled), an error only for real failures.
-//   - A handler panic must not crash the process (see e.attempt).
+// Run owns the claim, maintenance, notification and shutdown goroutines.
+// Handlers must honour context cancellation, as required by Handler's contract.
 func (e *Engine) Run(ctx context.Context) error {
-	_ = ctx
-	return ErrNotImplemented
+	if ctx.Err() != nil {
+		return nil
+	}
+	g, claimCtx := errgroup.WithContext(ctx)
+	workCtx, hardStop := context.WithCancelCause(context.WithoutCancel(ctx))
+	defer hardStop(errHardStop)
+	drained := make(chan struct{})
+	wake := e.listen(claimCtx, g)
+	g.Go(func() error { defer close(drained); return e.fetchLoop(claimCtx, workCtx, wake) })
+	g.Go(func() error { return e.every(claimCtx, e.cfg.ReapEvery, e.reap) })
+	g.Go(func() error { return e.every(claimCtx, e.cfg.CleanEvery, e.clean) })
+	g.Go(func() error {
+		select {
+		case <-claimCtx.Done():
+		case <-drained:
+			return nil
+		}
+		timer := time.NewTimer(e.cfg.SoftStop)
+		defer timer.Stop()
+		select {
+		case <-drained:
+		case <-timer.C:
+			hardStop(errHardStop)
+		}
+		return nil
+	})
+	err := g.Wait()
+	releaseErr := e.release(ctx)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		return errors.Join(err, releaseErr)
+	}
+	return releaseErr
 }
 
-// fetchLoop is the claim loop (blueprint 7.3b).
-//
-// TODO(blessing): implement. Invariants:
-//   - Wait for (wake | ticker(PollInterval <= 1s) | a slot freeing up). Polling is the
-//     correctness floor; NOTIFY (wake) is only an accelerator and may be nil or silent.
-//   - Debounce wake-ups by NotifyDebounce (100ms) so a burst of NOTIFYs = one claim.
-//   - Claim at most free-slot-count rows: e.store.Claim(ctx, WorkerID, free, Lease).
-//     Claim is ONE short statement; no transaction may be open while Handle runs.
-//   - Run each claimed delivery in its own goroutine under
-//     context.WithTimeout(workCtx, AttemptTimeout); bound concurrency (errgroup.SetLimit
-//     or a semaphore) to Concurrency.
-//   - Record queue wait (now - run_at) via e.obs.QueueWait.
-//   - On ctx.Done(): stop claiming and return; draining is Run's job.
-//
-//nolint:unused // TODO(blessing): called from Run once implemented.
-func (e *Engine) fetchLoop(ctx context.Context, wake <-chan struct{}) error {
-	_, _ = ctx, wake
-	return ErrNotImplemented
+var errHardStop = errors.New("worker hard stop")
+
+// fetchLoop alone owns the slot counter. Each completion sends exactly one slot.
+func (e *Engine) fetchLoop(ctx, workCtx context.Context, wake <-chan struct{}) error {
+	var attempts errgroup.Group
+	defer func() { _ = attempts.Wait() }()
+	free := e.cfg.Concurrency
+	slots := make(chan struct{}, free)
+	ticker := time.NewTicker(e.cfg.PollInterval)
+	defer ticker.Stop()
+	var lastNotify time.Time
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if free > 0 {
+			rows, err := e.store.Claim(ctx, e.cfg.WorkerID, free, e.cfg.Lease, MaxAttempts(e.cfg.Schedule))
+			if err != nil && ctx.Err() == nil {
+				e.log.ErrorContext(ctx, "claim failed")
+			}
+			for _, d := range rows {
+				free--
+				e.obs.QueueWait(max(0, time.Since(d.RunAt)))
+				attempts.Go(func() error {
+					defer func() { slots <- struct{}{} }()
+					if err := e.attempt(workCtx, d); err != nil {
+						e.log.ErrorContext(workCtx, "attempt write failed", "delivery_id", d.ID, "attempt", d.Attempt)
+					}
+					return nil
+				})
+			}
+		}
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+				break wait
+			case <-slots:
+				free++
+				break wait
+			case <-wake:
+				if time.Since(lastNotify) < e.cfg.NotifyDebounce {
+					continue
+				}
+				lastNotify = time.Now()
+				break wait
+			}
+		}
+	}
 }
 
-// attempt executes one claimed delivery: load message/endpoint, open secrets, call
-// the handler, then e.finish.
-//
-// TODO(blessing): implement. Invariants:
-//   - recover() a handler panic and turn it into Result{Outcome: Retry, Err: ...}; a
-//     panicking handler must never crash the worker (TDD test 5).
-//   - ctx carries the hard deadline (AttemptTimeout); Lease = 2 x AttemptTimeout so a
-//     well-behaved attempt always finishes before its lease can be reaped.
-//   - Record the attempt in delivery_attempts (InsertAttempt) and e.obs.AttemptFinished.
-//
-//nolint:unused // TODO(blessing): called from fetchLoop once implemented.
-func (e *Engine) attempt(ctx context.Context, d db.Delivery) error {
-	_, _ = ctx, d
-	return ErrNotImplemented
+func (e *Engine) attempt(workCtx context.Context, d db.Delivery) error {
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(workCtx, e.cfg.AttemptTimeout)
+	defer cancel()
+	carrier := propagation.MapCarrier{}
+	_ = json.Unmarshal(d.TraceContext, &carrier)
+	parent := otel.GetTextMapPropagator().Extract(ctx, carrier)
+	opts := []trace.SpanStartOption{trace.WithAttributes(attribute.String("delivery_id", d.ID.String()), attribute.Int("attempt", int(d.Attempt)))}
+	if sc := trace.SpanContextFromContext(parent); sc.IsValid() {
+		opts = append(opts, trace.WithLinks(trace.Link{SpanContext: sc}))
+	}
+	ctx, span := otel.Tracer("hookrelay/engine").Start(ctx, "delivery.attempt", opts...)
+	defer span.End()
+	res := e.handle(ctx, d)
+	// Only the worker's hard stop abandons the claim. An ordinary attempt deadline
+	// consumes budget and is recorded as Retry.
+	if errors.Is(context.Cause(workCtx), errHardStop) {
+		return nil
+	}
+	if res.Outcome != Succeeded && res.Outcome != Retry && res.Outcome != Permanent {
+		res.Outcome = Retry
+	}
+	took := time.Since(started)
+	err := e.finish(ctx, d, res, started, took, span.SpanContext().TraceID().String())
+	if err == nil {
+		e.obs.AttemptFinished(res.Outcome.String(), took)
+	}
+	return err
 }
 
-// finish writes the fenced result of one attempt.
-//
-// TODO(blessing): implement (blueprint 6 FinishDelivery, ADR-0002). Invariants:
-//   - The write is e.store.Finish: UPDATE ... WHERE id=$1 AND attempt=$2 AND state='running'.
-//     ok=false (0 rows) => this worker lost the lease (reaped, maybe re-claimed by
-//     someone else): log at info, DISCARD the result, do not touch endpoint health.
-//   - Succeeded -> state succeeded, finished_at now.
-//   - Retry -> NextRunAt(now, attempt, Schedule, res.RetryAfter, RetryAfterCap, nil);
-//     ok=false => dead (finished_at now, e.obs.Dead) else queued at next.
-//   - Permanent -> dead. StatusCode 410 also disables the endpoint (DisableEndpoint).
-//   - Update endpoint health with NextCircuit(prev, outcome, now) (UpdateEndpointHealth);
-//     disable if FailingFor(now) >= DisableAfter.
-//   - Use a short context derived with context.WithoutCancel so a result computed just
-//     before shutdown still gets written.
-//
-//nolint:unused // TODO(blessing): called from attempt once implemented.
-func (e *Engine) finish(ctx context.Context, d db.Delivery, res Result) error {
-	_, _, _ = ctx, d, res
-	return ErrNotImplemented
+func (e *Engine) handle(ctx context.Context, d db.Delivery) (res Result) {
+	res.Outcome = Retry
+	defer func() {
+		if recover() != nil {
+			res = Result{Outcome: Retry, Err: errors.New("handler panicked")}
+		}
+	}()
+	ep, err := e.store.Q.GetEndpointByID(ctx, d.EndpointID)
+	if err != nil {
+		res.Err = err
+		return res
+	}
+	m, err := e.store.Q.GetMessage(ctx, db.GetMessageParams{ID: d.MessageID, TenantID: ep.TenantID})
+	if err != nil {
+		res.Err = err
+		return res
+	}
+	old, err := e.store.Q.ActiveEndpointSecrets(ctx, ep.ID)
+	if err != nil {
+		res.Err = err
+		return res
+	}
+	sealed := append([][]byte(nil), ep.Secrets...)
+	sealed = append(sealed, old...)
+	secrets := make([][]byte, 0, len(sealed))
+	for _, b := range sealed {
+		key, err := e.open(b)
+		if err != nil {
+			res.Err = errors.New("open endpoint secret")
+			return res
+		}
+		secrets = append(secrets, key)
+	}
+	return e.handler.Handle(ctx, Delivery{ID: d.ID, MessageID: m.ID, EndpointID: ep.ID, Attempt: d.Attempt,
+		EventType: m.EventType, Payload: m.Payload, MessageAt: m.CreatedAt, URL: ep.Url, Secrets: secrets, TraceContext: d.TraceContext})
 }
 
-// reap requeues deliveries whose lease expired (a worker died mid-attempt).
-//
-// TODO(blessing): implement. Invariants:
-//   - e.store.Reap(ctx, MaxAttempts(Schedule)): expired -> queued, or dead when
-//     attempt >= max. Safe on every replica (SKIP LOCKED), no leader election.
-//   - Loop while a full batch (100) comes back; report e.obs.LeaseRecovered / Dead.
-//
-//nolint:unused // TODO(blessing): called from Run once implemented.
-func (e *Engine) reap(ctx context.Context) error {
-	_ = ctx
-	return ErrNotImplemented
-}
-
-// clean deletes finished rows past retention (River-style cleaner).
-//
-// TODO(blessing): implement. Invariants:
-//   - DeleteFinishedBefore in small batches (e.g. 1000) for succeeded (RetainSucceed)
-//     and dead (RetainDead), then DeleteOrphanMessages. Short statements only: long
-//     deletes are exactly the vacuum trap from blueprint 6.
-//
-//nolint:unused // TODO(blessing): called from Run once implemented.
-func (e *Engine) clean(ctx context.Context) error {
-	_ = ctx
-	return ErrNotImplemented
-}
-
-// every runs fn on a ticker until ctx is done. Errors are logged, not fatal.
-//
-// TODO(blessing): implement. The goroutine's owner is Run's errgroup; its exit is ctx.
-//
-//nolint:unused // TODO(blessing): called from Run once implemented.
-func (e *Engine) every(ctx context.Context, interval time.Duration, fn func(context.Context) error) error {
-	_, _, _ = ctx, interval, fn
-	return ErrNotImplemented
-}
-
-// listen subscribes to NOTIFY "relay" and returns a wake channel.
-//
-// TODO(blessing): implement (ADR-0003). Invariants:
-//   - Returns nil when Notify is off; a nil channel blocks forever in select, which is
-//     exactly "no accelerator". Polling still guarantees progress.
-//   - Use a DEDICATED connection (pool.Acquire + Hijack, or pgx.Connect), never a
-//     transaction-pooled one; LISTEN does not work through PgBouncer transaction mode.
-//   - Non-blocking send into a buffered(1) channel so many NOTIFYs coalesce.
-//   - Reconnect with backoff on error; the goroutine exits when ctx is done.
-//
-//nolint:unused // TODO(blessing): called from Run once implemented.
-func (e *Engine) listen(ctx context.Context) <-chan struct{} {
-	_ = ctx
+// finish commits the fence, audit and endpoint transition together. Serializing
+// endpoint health under a row lock prevents concurrent failures losing increments.
+func (e *Engine) finish(parent context.Context, d db.Delivery, res Result, started time.Time, took time.Duration, traceID string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), min(e.cfg.ReleaseTimeout, 2*time.Second))
+	defer cancel()
+	now := time.Now()
+	state := db.DeliveryStateSucceeded
+	runAt := d.RunAt
+	var finished *time.Time
+	switch res.Outcome {
+	case Retry:
+		next, ok := NextRunAt(now, int(d.Attempt-d.BudgetBase), e.cfg.Schedule, res.RetryAfter, e.cfg.RetryAfterCap, nil)
+		state = db.DeliveryStateDead
+		if ok {
+			state, runAt = db.DeliveryStateQueued, next
+		}
+	case Permanent:
+		state = db.DeliveryStateDead
+	}
+	if state != db.DeliveryStateQueued {
+		finished = &now
+	}
+	var accepted bool
+	err := e.store.Tx(ctx, func(q *db.Queries) error {
+		n, err := q.FinishDelivery(ctx, db.FinishDeliveryParams{ID: d.ID, Attempt: d.Attempt, State: state, RunAt: runAt, FinishedAt: finished})
+		if err != nil || n == 0 {
+			return err
+		}
+		accepted = true
+		var status *int32
+		if res.StatusCode > 0 {
+			code := int32(min(res.StatusCode, 999))
+			status = &code
+		}
+		var safeError *string
+		if res.Err != nil {
+			msg := "delivery attempt failed"
+			safeError = &msg
+		}
+		if err := q.InsertAttempt(ctx, db.InsertAttemptParams{DeliveryID: d.ID, Attempt: d.Attempt, StartedAt: started,
+			DurationMs: int32(max(0, min(took.Milliseconds(), 2147483647))), StatusCode: status, Error: safeError, ResponseSnippet: responseSnippet(res.Err), Outcome: res.Outcome.String(), TraceID: &traceID}); err != nil {
+			return err
+		}
+		ep, err := q.LockEndpoint(ctx, d.EndpointID)
+		if err != nil {
+			return err
+		}
+		prev := Circuit{ConsecutiveFailures: int(ep.ConsecutiveFailures)}
+		if ep.CircuitOpenUntil != nil {
+			prev.OpenUntil = *ep.CircuitOpenUntil
+		}
+		if ep.FirstFailureAt != nil {
+			prev.FirstFailureAt = *ep.FirstFailureAt
+		}
+		health := NextCircuit(prev, res.Outcome, now)
+		var until, first *time.Time
+		if !health.OpenUntil.IsZero() {
+			until = &health.OpenUntil
+		}
+		if !health.FirstFailureAt.IsZero() {
+			first = &health.FirstFailureAt
+		}
+		if err := q.UpdateEndpointHealth(ctx, db.UpdateEndpointHealthParams{ID: ep.ID, ConsecutiveFailures: int32(max(0, min(health.ConsecutiveFailures, 2147483647))), CircuitOpenUntil: until, FirstFailureAt: first}); err != nil {
+			return err
+		}
+		if res.StatusCode == http.StatusGone || health.FailingFor(now) >= e.cfg.DisableAfter {
+			return q.DisableEndpoint(ctx, ep.ID)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("finish delivery: %w", err)
+	}
+	if !accepted {
+		e.log.InfoContext(ctx, "lease lost; discarded result", "delivery_id", d.ID, "attempt", d.Attempt, "outcome", res.Outcome.String())
+		return nil
+	}
+	if state == db.DeliveryStateDead {
+		e.obs.Dead(1)
+	}
+	e.log.InfoContext(ctx, "delivery finished", "delivery_id", d.ID, "attempt", d.Attempt, "outcome", res.Outcome.String())
 	return nil
 }
 
-// release hands back this worker's unfinished leases at shutdown.
-//
-// TODO(blessing): implement (blueprint 7.3c). Invariants:
-//   - Order: stop claiming -> wait SoftStop for in-flight attempts -> cancel their
-//     contexts (hard stop) -> release.
-//   - ctx := context.WithTimeout(context.WithoutCancel(parent), ReleaseTimeout)
-//   - e.store.ReleaseRunning(ctx, WorkerID): state=queued, run_at=now(), attempt=attempt-1,
-//     so an interrupted attempt does not burn retry budget. The receiver may still have
-//     seen it: that is why receivers dedupe on webhook-id.
-//
-//nolint:unused // TODO(blessing): called from Run once implemented.
-func (e *Engine) release(ctx context.Context) error {
-	_ = ctx
-	return ErrNotImplemented
+// responseSnippet accepts only an explicit audit contract, never err.Error().
+// Normalize arbitrary receiver bytes for Postgres text and bound them again after
+// normalization. Snippets are stored for inspection, never included in logs.
+func responseSnippet(err error) *string {
+	var source interface{ ResponseSnippet() string }
+	if !errors.As(err, &source) {
+		return nil
+	}
+	text := strings.ReplaceAll(strings.ToValidUTF8(source.ResponseSnippet(), "\uFFFD"), "\x00", "\uFFFD")
+	text = strings.ToValidUTF8(text[:min(len(text), 1024)], "")
+	return &text
+}
+
+func (e *Engine) reap(ctx context.Context) error {
+	for ctx.Err() == nil {
+		rows, err := e.store.Reap(ctx, MaxAttempts(e.cfg.Schedule))
+		if err != nil {
+			return err
+		}
+		e.obs.LeaseRecovered(len(rows))
+		for _, d := range rows {
+			if d.State == db.DeliveryStateDead {
+				e.obs.Dead(1)
+			}
+		}
+		if len(rows) < 100 {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (e *Engine) clean(ctx context.Context) error {
+	now := time.Now()
+	for _, retention := range []struct {
+		state db.DeliveryState
+		age   time.Duration
+	}{
+		{db.DeliveryStateSucceeded, e.cfg.RetainSucceed}, {db.DeliveryStateDead, e.cfg.RetainDead},
+	} {
+		for ctx.Err() == nil {
+			n, err := e.store.Q.DeleteFinishedBefore(ctx, db.DeleteFinishedBeforeParams{State: retention.state, Before: now.Add(-retention.age), Batch: 1000})
+			if err != nil {
+				return err
+			}
+			if n < 1000 {
+				break
+			}
+		}
+	}
+	for ctx.Err() == nil {
+		n, err := e.store.Q.DeleteOrphanMessages(ctx, db.DeleteOrphanMessagesParams{Before: now.Add(-max(e.cfg.RetainSucceed, e.cfg.RetainDead)), Batch: 1000})
+		if err != nil {
+			return err
+		}
+		if n < 1000 {
+			break
+		}
+	}
+	_, err := e.store.Q.DeleteExpiredSecrets(ctx)
+	return err
+}
+
+func (e *Engine) every(ctx context.Context, interval time.Duration, fn func(context.Context) error) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if err := fn(ctx); err != nil && ctx.Err() == nil {
+				e.log.ErrorContext(ctx, "maintenance failed")
+			}
+		}
+	}
+}
+
+func (e *Engine) listen(ctx context.Context, g *errgroup.Group) <-chan struct{} {
+	if !e.cfg.Notify {
+		return nil
+	}
+	wake := make(chan struct{}, 1)
+	g.Go(func() error {
+		backoff := 100 * time.Millisecond
+		for ctx.Err() == nil {
+			err := e.listenOnce(ctx, wake)
+			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil
+			}
+			if err != nil {
+				e.log.WarnContext(ctx, "notification connection lost; polling continues")
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+			backoff = min(5*time.Second, backoff*2)
+		}
+		return nil
+	})
+	return wake
+}
+
+func (e *Engine) listenOnce(ctx context.Context, wake chan<- struct{}) error {
+	cfg := e.store.Pool.Config().ConnConfig.Copy()
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = conn.Close(closeCtx)
+	}()
+	if _, err := conn.Exec(ctx, "LISTEN relay"); err != nil {
+		return err
+	}
+	for {
+		if _, err := conn.WaitForNotification(ctx); err != nil {
+			return err
+		}
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (e *Engine) release(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), e.cfg.ReleaseTimeout)
+	defer cancel()
+	_, err := e.store.ReleaseRunning(ctx, e.cfg.WorkerID)
+	return err
 }

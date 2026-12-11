@@ -137,7 +137,7 @@ func serveOn(ctx context.Context, args []string, listener net.Listener) error {
 	if cfg.HasRole("worker") {
 		sender := webhook.NewSender(webhook.Options{Timeout: cfg.AttemptTimeout,
 			AllowInsecureTargets: cfg.AllowInsecureTargets, RetryAfterCap: cfg.RetryAfterCap, UserAgent: "hookrelay/" + version})
-		eng := engine.New(engineConfig(cfg), s, sender, sealer.Open, log.With("component", "engine"), metrics)
+		eng := engine.New(engineConfig(cfg), s, sender, sealer.Open, log, metrics)
 		g.Go(func() error { return runWorker(gctx, log, eng.Run) })
 	}
 	err = g.Wait()

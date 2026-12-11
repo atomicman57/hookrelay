@@ -14,9 +14,6 @@ HookRelay delivers signed webhooks on behalf of tenants. One binary, two roles
                     └─ OTLP traces → Jaeger · /metrics → Prometheus → Grafana
 ```
 
-Steps 1–3 and the background loops are the engine loop, which is **not implemented
-yet** (`internal/engine/engine.go`). The retry/recover, endpoint mutation and delivery-list API handlers also remain 501.
-
 ## Domain
 
 tenant → endpoint (URL, sealed signing secrets, event-type filter, circuit state) →
@@ -36,7 +33,7 @@ one delivery per enabled endpoint whose filter matches and `pg_notify('relay',''
 NOTIFY is only delivered if the transaction commits, which is the whole transactional
 enqueue story: no outbox, no second store.
 
-## Delivery path (stubbed; invariants)
+## Delivery path
 
 - **Claim** is one statement (`ClaimDeliveries`): CTE with `FOR UPDATE OF d SKIP LOCKED`,
   skipping disabled endpoints and open circuits, setting `state=running`,
@@ -48,9 +45,10 @@ enqueue story: no outbox, no second store.
 - **Lease = 2 × attempt timeout** (30 s). No heartbeat: a visibility timeout plus a reaper,
   like Faktory's `reserve_for` or River's timeout + rescuer (ADR-0002).
 - **Reaper** (every replica, `SKIP LOCKED`, batches of 100) requeues expired leases or
-  kills them at max attempts. No leader election: each loop is one idempotent statement.
+  kills them at max budget use (`attempt-budget_base`). No leader election: each loop is one idempotent statement.
 - **Shutdown**: stop claiming, wait `SoftStop` (20 s), cancel in-flight attempts, then
-  `ReleaseRunning` with `attempt-1` under `context.WithoutCancel`.
+  `ReleaseRunning` with `attempt-1` for unrecorded abandoned claims under a bounded
+  `context.WithoutCancel` context. Handlers must honour cancellation.
 
 ## Sending (implemented)
 
@@ -64,19 +62,19 @@ Status policy (ADR-0004): 2xx success; 410 permanent and disables the endpoint;
 429/502/503/504 retry honouring `Retry-After` (capped); everything else, including 3xx
 and other 4xx, retries.
 
-## Circuit breaker (math implemented, wiring stubbed)
+## Circuit breaker
 
 State lives on the endpoint row (`consecutive_failures`, `circuit_open_until`,
 `first_failure_at`) so every worker sees it and the claim query can skip open circuits.
 Five consecutive failures open it for 1 minute, doubling to a 1 hour cap; the first
-delivery claimed after the cooldown is the probe. `engine.NextCircuit` is the pure
+claim batch after the cooldown probes the endpoint. `engine.NextCircuit` is the pure
 transition function.
 
 ## Observability
 
 Logs are JSON (`slog`) with `trace_id`/`span_id`. HTTP server and client spans come from
-`otelhttp`; the submit trace context is stored on each delivery so attempt spans can link
-to it once the engine exists. Eight Prometheus metrics (see `internal/telemetry`), three
+`otelhttp`; the submit trace context is stored on each delivery and each attempt span links
+to that submit context. Eight Prometheus metrics (see `internal/telemetry`), three
 alerts (`observability/alerts.yml`), one dashboard.
 
 ## Known limitations
@@ -85,3 +83,8 @@ alerts (`observability/alerts.yml`), one dashboard.
 - The API rate limit is per replica, so the effective limit is N × the configured one.
 - `LISTEN` needs a dedicated, non-transaction-pooled connection (no PgBouncer
   transaction mode for workers).
+
+Manual replay preserves the fencing token, sets `budget_base=attempt` and inserts
+an audit row atomically. Completion, attempt audit and health updates share a short
+transaction, with endpoint health serialized under a row lock. Rotation archives
+previous current keys for 24 hours; attempts load only unexpired archived keys.

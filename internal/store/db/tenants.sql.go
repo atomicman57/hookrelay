@@ -12,6 +12,40 @@ import (
 	"github.com/google/uuid"
 )
 
+const activeEndpointSecrets = `-- name: ActiveEndpointSecrets :many
+SELECT secret FROM endpoint_secret_history WHERE endpoint_id = $1 AND expires_at > now() ORDER BY expires_at DESC
+`
+
+func (q *Queries) ActiveEndpointSecrets(ctx context.Context, endpointID uuid.UUID) ([][]byte, error) {
+	rows, err := q.db.Query(ctx, activeEndpointSecrets, endpointID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items [][]byte
+	for rows.Next() {
+		var secret []byte
+		if err := rows.Scan(&secret); err != nil {
+			return nil, err
+		}
+		items = append(items, secret)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const archiveEndpointSecret = `-- name: ArchiveEndpointSecret :exec
+INSERT INTO endpoint_secret_history (endpoint_id, secret, expires_at)
+SELECT id, unnest(secrets), now() + interval '24 hours' FROM endpoints WHERE id = $1
+`
+
+func (q *Queries) ArchiveEndpointSecret(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, archiveEndpointSecret, id)
+	return err
+}
+
 const countOpenCircuits = `-- name: CountOpenCircuits :one
 SELECT count(*)::bigint FROM endpoints WHERE circuit_open_until > now() AND disabled_at IS NULL
 `
@@ -78,6 +112,19 @@ func (q *Queries) CreateTenant(ctx context.Context, arg CreateTenantParams) (Ten
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const deleteExpiredSecrets = `-- name: DeleteExpiredSecrets :execrows
+DELETE FROM endpoint_secret_history WHERE ctid IN
+ (SELECT ctid FROM endpoint_secret_history WHERE expires_at <= now() LIMIT 1000)
+`
+
+func (q *Queries) DeleteExpiredSecrets(ctx context.Context) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteExpiredSecrets)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const disableEndpoint = `-- name: DisableEndpoint :exec
@@ -235,6 +282,127 @@ func (q *Queries) InsertMessage(ctx context.Context, arg InsertMessageParams) (M
 		&i.Payload,
 		&i.IdempotencyKey,
 		&i.RequestHash,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const lockEndpoint = `-- name: LockEndpoint :one
+SELECT id, tenant_id, url, event_types, secrets, disabled_at, consecutive_failures, circuit_open_until, first_failure_at, created_at FROM endpoints WHERE id = $1 FOR UPDATE
+`
+
+func (q *Queries) LockEndpoint(ctx context.Context, id uuid.UUID) (Endpoint, error) {
+	row := q.db.QueryRow(ctx, lockEndpoint, id)
+	var i Endpoint
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Url,
+		&i.EventTypes,
+		&i.Secrets,
+		&i.DisabledAt,
+		&i.ConsecutiveFailures,
+		&i.CircuitOpenUntil,
+		&i.FirstFailureAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const lockTenantEndpoint = `-- name: LockTenantEndpoint :one
+SELECT id, tenant_id, url, event_types, secrets, disabled_at, consecutive_failures, circuit_open_until, first_failure_at, created_at FROM endpoints WHERE id = $1 AND tenant_id = $2 FOR UPDATE
+`
+
+type LockTenantEndpointParams struct {
+	ID       uuid.UUID
+	TenantID uuid.UUID
+}
+
+func (q *Queries) LockTenantEndpoint(ctx context.Context, arg LockTenantEndpointParams) (Endpoint, error) {
+	row := q.db.QueryRow(ctx, lockTenantEndpoint, arg.ID, arg.TenantID)
+	var i Endpoint
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Url,
+		&i.EventTypes,
+		&i.Secrets,
+		&i.DisabledAt,
+		&i.ConsecutiveFailures,
+		&i.CircuitOpenUntil,
+		&i.FirstFailureAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const resetEndpointHealth = `-- name: ResetEndpointHealth :exec
+UPDATE endpoints SET disabled_at = NULL, consecutive_failures = 0, circuit_open_until = NULL, first_failure_at = NULL
+WHERE id = $1 AND tenant_id = $2
+`
+
+type ResetEndpointHealthParams struct {
+	ID       uuid.UUID
+	TenantID uuid.UUID
+}
+
+func (q *Queries) ResetEndpointHealth(ctx context.Context, arg ResetEndpointHealthParams) error {
+	_, err := q.db.Exec(ctx, resetEndpointHealth, arg.ID, arg.TenantID)
+	return err
+}
+
+const rotateEndpointSecret = `-- name: RotateEndpointSecret :one
+UPDATE endpoints SET secrets = $1 WHERE id = $2 AND tenant_id = $3 RETURNING id, tenant_id, url, event_types, secrets, disabled_at, consecutive_failures, circuit_open_until, first_failure_at, created_at
+`
+
+type RotateEndpointSecretParams struct {
+	Secrets  [][]byte
+	ID       uuid.UUID
+	TenantID uuid.UUID
+}
+
+func (q *Queries) RotateEndpointSecret(ctx context.Context, arg RotateEndpointSecretParams) (Endpoint, error) {
+	row := q.db.QueryRow(ctx, rotateEndpointSecret, arg.Secrets, arg.ID, arg.TenantID)
+	var i Endpoint
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Url,
+		&i.EventTypes,
+		&i.Secrets,
+		&i.DisabledAt,
+		&i.ConsecutiveFailures,
+		&i.CircuitOpenUntil,
+		&i.FirstFailureAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const setEndpointDisabled = `-- name: SetEndpointDisabled :one
+UPDATE endpoints SET disabled_at = CASE WHEN $1::boolean THEN now() ELSE NULL END
+WHERE id = $2 AND tenant_id = $3 RETURNING id, tenant_id, url, event_types, secrets, disabled_at, consecutive_failures, circuit_open_until, first_failure_at, created_at
+`
+
+type SetEndpointDisabledParams struct {
+	Disabled bool
+	ID       uuid.UUID
+	TenantID uuid.UUID
+}
+
+func (q *Queries) SetEndpointDisabled(ctx context.Context, arg SetEndpointDisabledParams) (Endpoint, error) {
+	row := q.db.QueryRow(ctx, setEndpointDisabled, arg.Disabled, arg.ID, arg.TenantID)
+	var i Endpoint
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Url,
+		&i.EventTypes,
+		&i.Secrets,
+		&i.DisabledAt,
+		&i.ConsecutiveFailures,
+		&i.CircuitOpenUntil,
+		&i.FirstFailureAt,
 		&i.CreatedAt,
 	)
 	return i, err

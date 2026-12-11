@@ -160,6 +160,9 @@ type StatusError struct {
 	Snippet string
 }
 
+// ResponseSnippet exposes bounded, redacted receiver text for the attempt audit.
+func (e *StatusError) ResponseSnippet() string { return e.Snippet }
+
 func (e *StatusError) Error() string { return fmt.Sprintf("webhook: receiver returned %d", e.Code) }
 
 // sendError preserves classification without allowing net/http URL errors into logs.

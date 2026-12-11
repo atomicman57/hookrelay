@@ -213,3 +213,16 @@ func TestLogsOmitPanicValuesAndRawPaths(t *testing.T) {
 		t.Fatalf("request data leaked into logs: %s", output.String())
 	}
 }
+
+func TestDeliveryListTenantIsolation(t *testing.T) {
+	f := newFixture(t, Deps{})
+	foreign := testutil.Deliveries(t, f.s.Pool, 2)
+	res, body := do(t, f.h, "GET", "/v1/deliveries", f.key, nil, nil)
+	if res.StatusCode != http.StatusOK || !strings.Contains(string(body), `"data":[]`) {
+		t.Fatalf("foreign rows leaked: %d %s", res.StatusCode, body)
+	}
+	res, _ = do(t, f.h, "GET", "/v1/deliveries?endpoint_id="+foreign.String(), f.key, nil, nil)
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign endpoint filter = %d", res.StatusCode)
+	}
+}

@@ -8,7 +8,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// requireOwnership keeps unfinished mutation routes from exposing foreign IDs.
+// requireOwnership prevents mutation routes from exposing foreign IDs.
 func requireOwnership(d Deps, endpoint bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id, err := uuid.Parse(r.PathValue("id"))
