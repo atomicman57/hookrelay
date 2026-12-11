@@ -28,6 +28,7 @@ type Deps struct {
 	RateLimit            rate.Limit  // per tenant, per API replica (approximate by design)
 	RateBurst            int
 	NewKey               func() ([]byte, error) // endpoint signing key generator
+	OpsOnly              bool                   // worker-only process: serve /healthz /readyz /metrics only
 }
 
 // NewServer builds the handler tree.

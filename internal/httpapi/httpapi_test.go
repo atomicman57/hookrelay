@@ -68,6 +68,16 @@ func TestReadyzDraining(t *testing.T) {
 	}
 }
 
+func TestOpsOnlyServesNoAPI(t *testing.T) {
+	h := NewServer(Deps{OpsOnly: true})
+	if resp, _ := do(t, h, "GET", "/healthz", "", nil, nil); resp.StatusCode != 200 {
+		t.Fatalf("healthz = %d", resp.StatusCode)
+	}
+	if resp, _ := do(t, h, "POST", "/v1/messages", "k", map[string]any{}, nil); resp.StatusCode != 404 {
+		t.Fatalf("ops-only server exposed the API: %d", resp.StatusCode)
+	}
+}
+
 func TestMetricsEndpoint(t *testing.T) {
 	if resp, _ := do(t, NewServer(Deps{}), "GET", "/metrics", "", nil, nil); resp.StatusCode != 200 {
 		t.Fatalf("metrics = %d", resp.StatusCode)

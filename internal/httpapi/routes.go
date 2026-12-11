@@ -36,6 +36,9 @@ func routes(d Deps) []route {
 
 func addRoutes(mux *http.ServeMux, d Deps) {
 	for _, r := range routes(d) {
+		if r.auth && d.OpsOnly {
+			continue
+		}
 		h := r.handler
 		if r.auth {
 			h = authenticate(d, h)
