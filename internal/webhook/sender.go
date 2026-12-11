@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -40,7 +42,7 @@ const SnippetLimit = 1024
 // NewSender builds the SSRF-safe client: dial-time IP filtering, no proxy (a proxy
 // would bypass the dial check), no redirects, hard timeout.
 func NewSender(o Options) *Sender {
-	if o.Timeout <= 0 {
+	if o.Timeout <= 0 || o.Timeout > 15*time.Second {
 		o.Timeout = 15 * time.Second
 	}
 	if o.RetryAfterCap <= 0 {
@@ -51,13 +53,17 @@ func NewSender(o Options) *Sender {
 	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second, Control: DialControl(o.AllowInsecureTargets)}
 	transport := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           dialer.DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: o.Timeout,
+		Proxy:                  nil,
+		DialContext:            dialer.DialContext,
+		ForceAttemptHTTP2:      true,
+		MaxIdleConns:           100,
+		IdleConnTimeout:        90 * time.Second,
+		TLSHandshakeTimeout:    5 * time.Second,
+		ResponseHeaderTimeout:  o.Timeout,
+		DisableCompression:     true,
+		MaxIdleConnsPerHost:    10,
+		MaxConnsPerHost:        32,
+		MaxResponseHeaderBytes: 32 << 10,
 	}
 	return &Sender{
 		opts: o,
@@ -83,9 +89,17 @@ var ErrInsecureTarget = errors.New("webhook: only https targets are allowed")
 // Handle performs one signed attempt. It never panics on bad input and always
 // respects ctx.
 func (s *Sender) Handle(ctx context.Context, d engine.Delivery) engine.Result {
+	if len(d.Secrets) == 0 || len(d.Secrets) > MaxSignatures {
+		return engine.Result{Outcome: engine.Permanent, Err: errors.New("webhook: invalid signing key set")}
+	}
+	for _, key := range d.Secrets {
+		if len(key) == 0 {
+			return engine.Result{Outcome: engine.Permanent, Err: errors.New("webhook: empty signing key")}
+		}
+	}
 	u, err := url.Parse(d.URL)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return engine.Result{Outcome: engine.Permanent, Err: fmt.Errorf("webhook: invalid url %q", d.URL)}
+	if err != nil || u.Hostname() == "" || u.User != nil || len(d.URL) > 2048 || (u.Scheme != "https" && u.Scheme != "http") {
+		return engine.Result{Outcome: engine.Permanent, Err: errors.New("webhook: invalid target URL")}
 	}
 	if u.Scheme == "http" && !s.opts.AllowInsecureTargets {
 		return engine.Result{Outcome: engine.Permanent, Err: ErrInsecureTarget}
@@ -103,15 +117,32 @@ func (s *Sender) Handle(ctx context.Context, d engine.Delivery) engine.Result {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", s.opts.UserAgent)
 	req.Header.Set(HeaderID, msgID) // stable across retries: receivers dedupe on it
-	req.Header.Set(HeaderTimestamp, fmt.Sprint(now.Unix()))
+	req.Header.Set(HeaderTimestamp, strconv.FormatInt(now.Unix(), 10))
 	req.Header.Set(HeaderSignature, SignatureHeader(d.Secrets, msgID, now, body))
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return engine.Result{Outcome: engine.Retry, Err: err} // network error, timeout, blocked dial
+		return engine.Result{Outcome: engine.Retry, Err: safeSendError(err)} // retain error identity without exposing URL credentials or query
 	}
-	defer func() { _ = resp.Body.Close() }()
-	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, SnippetLimit))
+	defer func() { _ = resp.Body.Close() }() // best effort after bounded read/drain
+	snippet, readErr := io.ReadAll(io.LimitReader(resp.Body, SnippetLimit))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4*SnippetLimit)) // bounded best-effort reuse; total client timeout still applies
+	if readErr != nil {
+		return engine.Result{Outcome: engine.Retry, StatusCode: resp.StatusCode, Err: errors.New("webhook: read response failed")}
+	}
+	for _, values := range req.Header {
+		for _, value := range values {
+			if value != "" {
+				snippet = []byte(strings.ReplaceAll(string(snippet), value, "<redacted>"))
+			}
+		}
+	}
+	for _, secret := range d.Secrets {
+		if len(secret) > 0 {
+			snippet = []byte(strings.ReplaceAll(string(snippet), string(secret), "<redacted>"))
+		}
+	}
+	snippet = snippet[:min(len(snippet), SnippetLimit)]
 	outcome, throttle := Classify(resp.StatusCode)
 	res := engine.Result{Outcome: outcome, StatusCode: resp.StatusCode}
 	if throttle {
@@ -130,3 +161,10 @@ type StatusError struct {
 }
 
 func (e *StatusError) Error() string { return fmt.Sprintf("webhook: receiver returned %d", e.Code) }
+
+// sendError preserves classification without allowing net/http URL errors into logs.
+type sendError struct{ cause error }
+
+func (e *sendError) Error() string  { return "webhook: request failed" }
+func (e *sendError) Unwrap() error  { return e.cause }
+func safeSendError(err error) error { return &sendError{cause: err} }

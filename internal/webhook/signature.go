@@ -24,6 +24,11 @@ const (
 	secretPrefix = "whsec_"
 	// DefaultTolerance is how far webhook-timestamp may drift from the receiver clock.
 	DefaultTolerance = 5 * time.Minute
+
+	// MaxSignatureHeader bounds parser work and allocation.
+	MaxSignatureHeader = 4096
+	// MaxSignatures bounds the rotation list accepted by a verifier.
+	MaxSignatures = 16
 )
 
 // Verification errors.
@@ -77,10 +82,18 @@ func mac(key []byte, msgID string, unix int64, body []byte) []byte {
 // ParseSignatures extracts the decoded v1 signatures from a webhook-signature
 // header value. Unknown versions (e.g. v1a asymmetric) and malformed entries are skipped.
 func ParseSignatures(header string) [][]byte {
+	if len(header) > MaxSignatureHeader {
+		return nil
+	}
 	var out [][]byte
-	for _, part := range strings.Fields(header) {
+	count := 0
+	for part := range strings.FieldsSeq(header) {
+		count++
+		if count > MaxSignatures {
+			return nil
+		}
 		version, sig, ok := strings.Cut(part, ",")
-		if !ok || version != "v1" {
+		if !ok || version != "v1" || len(sig) != base64.StdEncoding.EncodedLen(sha256.Size) {
 			continue
 		}
 		b, err := base64.StdEncoding.DecodeString(sig)

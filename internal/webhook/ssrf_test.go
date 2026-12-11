@@ -23,7 +23,7 @@ func TestBlocked(t *testing.T) {
 		{"172.32.0.1", false, false}, // just outside 172.16/12
 		{"192.168.1.1", true, false},
 		{"100.64.0.1", true, false}, // CGNAT
-		{"fd00:ec2::254", true, false},
+		{"fd00:ec2::254", true, true},
 		{"169.254.169.254", true, true}, // metadata: always blocked
 		{"169.254.0.1", true, true},
 		{"fe80::1", true, true},

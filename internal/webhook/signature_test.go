@@ -1,8 +1,9 @@
 package webhook
 
 import (
-	"fmt"
+	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +13,7 @@ import (
 
 // Official vector: standard-webhooks/libraries v1.4.2, go/webhook_test.go (TestWebhookSign).
 const (
-	vecSecret  = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+	vecSecret  = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" //nolint:gosec // public Standard Webhooks test vector
 	vecMsgID   = "msg_p5jXN8AQM9LWM0D4loKWxJek"
 	vecUnix    = 1614265330
 	vecPayload = `{"test": 2432232314}`
@@ -32,7 +33,7 @@ func TestSignOfficialVector(t *testing.T) {
 func headers(id string, ts time.Time, sig string) http.Header {
 	h := http.Header{}
 	h.Set(HeaderID, id)
-	h.Set(HeaderTimestamp, fmt.Sprint(ts.Unix()))
+	h.Set(HeaderTimestamp, strconv.FormatInt(ts.Unix(), 10))
 	h.Set(HeaderSignature, sig)
 	return h
 }
@@ -98,14 +99,14 @@ func TestVerify(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := Verify(tt.keys, tt.h, tt.body, tt.now, DefaultTolerance); err != tt.want {
+			if err := Verify(tt.keys, tt.h, tt.body, tt.now, DefaultTolerance); !errors.Is(err, tt.want) {
 				t.Fatalf("Verify = %v, want %v", err, tt.want)
 			}
 		})
 	}
 	bad := headers(vecMsgID, now, vecWant)
 	bad.Set(HeaderTimestamp, "yesterday")
-	if err := Verify([][]byte{oldKey}, bad, body, now, DefaultTolerance); err != ErrBadTimestamp {
+	if err := Verify([][]byte{oldKey}, bad, body, now, DefaultTolerance); !errors.Is(err, ErrBadTimestamp) {
 		t.Fatalf("bad timestamp: %v", err)
 	}
 }
@@ -131,7 +132,11 @@ func FuzzParseSignatures(f *testing.F) {
 	f.Add("v1,abc v1a,def  v1," + strings.Repeat("A", 44))
 	f.Add(",,, v1, v2,x")
 	f.Fuzz(func(t *testing.T, header string) {
-		for _, s := range ParseSignatures(header) {
+		sigs := ParseSignatures(header)
+		if len(sigs) > MaxSignatures {
+			t.Fatal("unbounded signature count")
+		}
+		for _, s := range sigs {
 			if len(s) != 32 {
 				t.Fatalf("parsed signature of %d bytes", len(s))
 			}
