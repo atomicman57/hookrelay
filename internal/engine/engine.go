@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -299,7 +300,7 @@ func (e *Engine) finish(parent context.Context, d db.Delivery, res Result, start
 			safeError = &msg
 		}
 		if err := q.InsertAttempt(ctx, db.InsertAttemptParams{DeliveryID: d.ID, Attempt: d.Attempt, StartedAt: started,
-			DurationMs: int32(max(0, min(took.Milliseconds(), 2147483647))), StatusCode: status, Error: safeError, Outcome: res.Outcome.String(), TraceID: &traceID}); err != nil {
+			DurationMs: int32(max(0, min(took.Milliseconds(), 2147483647))), StatusCode: status, Error: safeError, ResponseSnippet: responseSnippet(res.Err), Outcome: res.Outcome.String(), TraceID: &traceID}); err != nil {
 			return err
 		}
 		ep, err := q.LockEndpoint(ctx, d.EndpointID)
@@ -341,6 +342,19 @@ func (e *Engine) finish(parent context.Context, d db.Delivery, res Result, start
 	}
 	e.log.InfoContext(ctx, "delivery finished", "delivery_id", d.ID, "attempt", d.Attempt, "outcome", res.Outcome.String())
 	return nil
+}
+
+// responseSnippet accepts only an explicit audit contract, never err.Error().
+// Normalize arbitrary receiver bytes for Postgres text and bound them again after
+// normalization. Snippets are stored for inspection, never included in logs.
+func responseSnippet(err error) *string {
+	var source interface{ ResponseSnippet() string }
+	if !errors.As(err, &source) {
+		return nil
+	}
+	text := strings.ReplaceAll(strings.ToValidUTF8(source.ResponseSnippet(), "\uFFFD"), "\x00", "\uFFFD")
+	text = strings.ToValidUTF8(text[:min(len(text), 1024)], "")
+	return &text
 }
 
 func (e *Engine) reap(ctx context.Context) error {

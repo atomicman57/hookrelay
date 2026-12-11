@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -604,5 +606,29 @@ func TestEngineCompletionProtectsClaimWhileHealthIsContended(t *testing.T) {
 	r.stop(t, 5*time.Second)
 	if calls.Load() != 1 {
 		t.Fatalf("handler calls=%d", calls.Load())
+	}
+}
+
+type snippetError string
+
+func (snippetError) Error() string             { return "receiver failure" }
+func (s snippetError) ResponseSnippet() string { return string(s) }
+
+func TestEngineAuditsBoundedReceiverSnippet(t *testing.T) {
+	pool := testutil.NewPool(t)
+	testutil.Deliveries(t, pool, 1)
+	cfg := fastConfig("snippet")
+	cfg.Schedule = []time.Duration{0}
+	r := start(t, pool, cfg, engine.HandlerFunc(func(context.Context, engine.Delivery) engine.Result {
+		return engine.Result{Outcome: engine.Retry, StatusCode: 503, Err: snippetError(strings.Repeat("\x00\xff", 2000))}
+	}))
+	waitFor(t, 5*time.Second, "snippet committed", func() bool { return testutil.StateCounts(t, pool)["dead"] == 1 })
+	r.stop(t, 5*time.Second)
+	var snippet string
+	if err := pool.QueryRow(t.Context(), `SELECT response_snippet FROM delivery_attempts`).Scan(&snippet); err != nil {
+		t.Fatal(err)
+	}
+	if len(snippet) == 0 || len(snippet) > 1024 || !utf8.ValidString(snippet) || strings.ContainsRune(snippet, 0) {
+		t.Fatal("invalid audit snippet")
 	}
 }

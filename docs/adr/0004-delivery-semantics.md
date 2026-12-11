@@ -38,7 +38,9 @@ Single-delivery retry leaves endpoint health unchanged.
 The sender enforces HTTPS, dial-time IP filtering, no redirects and no environment
 proxy. The explicit local-development flag permits HTTP/private targets while still
 blocking metadata and reserved/transition ranges. Logs and attempt errors exclude
-payloads, receiver snippets, signing secrets and API keys.
+payloads, receiver snippets, signing secrets and API keys. Accepted failure
+attempts can retain a bounded, sender-redacted receiver snippet in the database,
+normalized to valid UTF-8 without NUL bytes. Treat those audit rows as sensitive.
 
 ## Alternatives
 
