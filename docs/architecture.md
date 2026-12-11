@@ -1,0 +1,87 @@
+# Architecture
+
+HookRelay delivers signed webhooks on behalf of tenants. One binary, two roles
+(`api`, `worker`), one datastore (Postgres).
+
+```
+ clients ──REST──▶ relay (api role) ──tx: INSERT message + N deliveries (+ pg_notify)──▶ PostgreSQL
+                                                                                           ▲  │ NOTIFY (hint)
+                 relay (worker role) ◀── LISTEN (best-effort) + poll every ≤1s ────────────┘  │
+                    │ 1. claim batch (SKIP LOCKED, lease 30 s, attempt+1)   ── short tx ──────┘
+                    │ 2. HTTP POST (15 s timeout, signed, SSRF-safe)         ── NO tx open
+                    │ 3. record attempt + set next state + endpoint health   ── short tx, fenced by attempt
+                    │ background loops (every replica, all SKIP LOCKED): reaper (expired leases), cleaner (retention)
+                    └─ OTLP traces → Jaeger · /metrics → Prometheus → Grafana
+```
+
+Steps 1–3 and the background loops are the engine loop, which is **not implemented
+yet** (`internal/engine/engine.go`). Everything around it is.
+
+## Domain
+
+tenant → endpoint (URL, sealed signing secrets, event-type filter, circuit state) →
+message (event type, JSON payload, idempotency key) → **delivery** (one message to one
+endpoint; the unit of work) → attempts.
+
+A delivery has five states: `queued`, `running`, `succeeded`, `dead`, `cancelled`.
+"Scheduled" and "retrying" are just `queued` with a future `run_at`; the attempt counter
+carries the rest.
+
+## Write path (implemented)
+
+`POST /v1/messages` runs one transaction (`store.Publish`): insert the message
+(`ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`), on conflict compare
+`request_hash` (same → return the original with 200, different → 409), otherwise insert
+one delivery per enabled endpoint whose filter matches and `pg_notify('relay','')`.
+NOTIFY is only delivered if the transaction commits, which is the whole transactional
+enqueue story: no outbox, no second store.
+
+## Delivery path (stubbed; invariants)
+
+- **Claim** is one statement (`ClaimDeliveries`): CTE with `FOR UPDATE OF d SKIP LOCKED`,
+  skipping disabled endpoints and open circuits, setting `state=running`,
+  `attempt=attempt+1`, `locked_by`, `lease_expires_at = now() + lease`.
+- **No transaction is open during the HTTP call.** Long transactions are the main way a
+  Postgres queue table bloats.
+- **Finish is fenced** by the attempt number: `WHERE id=$1 AND attempt=$2 AND state='running'`.
+  Zero rows means the lease was lost; the result is discarded.
+- **Lease = 2 × attempt timeout** (30 s). No heartbeat: a visibility timeout plus a reaper,
+  like Faktory's `reserve_for` or River's timeout + rescuer (ADR-0002).
+- **Reaper** (every replica, `SKIP LOCKED`, batches of 100) requeues expired leases or
+  kills them at max attempts. No leader election: each loop is one idempotent statement.
+- **Shutdown**: stop claiming, wait `SoftStop` (20 s), cancel in-flight attempts, then
+  `ReleaseRunning` with `attempt-1` under `context.WithoutCancel`.
+
+## Sending (implemented)
+
+`internal/webhook.Sender` builds `{"type","timestamp","data"}`, signs it
+(`webhook-id` = message id, stable across retries; `webhook-timestamp`;
+`webhook-signature: v1,<base64>` per active secret, space-separated), and posts it with a
+client that resolves DNS normally but rejects forbidden IPs **at dial time** (defeats DNS
+rebinding), refuses redirects and proxies, and reads at most 1 KB of the response.
+
+Status policy (ADR-0004): 2xx success; 410 permanent and disables the endpoint;
+429/502/503/504 retry honouring `Retry-After` (capped); everything else, including 3xx
+and other 4xx, retries.
+
+## Circuit breaker (math implemented, wiring stubbed)
+
+State lives on the endpoint row (`consecutive_failures`, `circuit_open_until`,
+`first_failure_at`) so every worker sees it and the claim query can skip open circuits.
+Five consecutive failures open it for 1 minute, doubling to a 1 hour cap; the first
+delivery claimed after the cooldown is the probe. `engine.NextCircuit` is the pure
+transition function.
+
+## Observability
+
+Logs are JSON (`slog`) with `trace_id`/`span_id`. HTTP server and client spans come from
+`otelhttp`; the submit trace context is stored on each delivery so attempt spans can link
+to it once the engine exists. Eight Prometheus metrics (see `internal/telemetry`), three
+alerts (`observability/alerts.yml`), one dashboard.
+
+## Known limitations
+
+- A noisy tenant can delay others (FIFO on `run_at`).
+- The API rate limit is per replica, so the effective limit is N × the configured one.
+- `LISTEN` needs a dedicated, non-transaction-pooled connection (no PgBouncer
+  transaction mode for workers).
