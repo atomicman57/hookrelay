@@ -1,0 +1,69 @@
+# DEV ONLY: the flaky webhook receiver from cmd/fakereceiver, from the same
+# image. Its /admin endpoints are unauthenticated; the smoke test reaches them
+# through `kubectl port-forward`. One replica: its stats live in memory.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fakereceiver
+  labels:
+    app.kubernetes.io/name: fakereceiver
+    app.kubernetes.io/part-of: hookrelay
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fakereceiver
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fakereceiver
+        app.kubernetes.io/part-of: hookrelay
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532 # distroless "nonroot"
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fakereceiver
+          image: hookrelay
+          imagePullPolicy: IfNotPresent
+          command: ["/fakereceiver"]
+          args: ["-addr", ":9090"]
+          ports:
+            - name: http
+              containerPort: 9090
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fakereceiver
+  labels:
+    app.kubernetes.io/name: fakereceiver
+    app.kubernetes.io/part-of: hookrelay
+spec:
+  selector:
+    app.kubernetes.io/name: fakereceiver
+  ports:
+    - name: http
+      port: 9090
+      targetPort: http

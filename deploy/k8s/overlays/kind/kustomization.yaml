@@ -1,0 +1,59 @@
+# Local kind overlay: base + dev Postgres + fakereceiver, in namespace
+# `hookrelay`. EVERY CREDENTIAL HERE IS A LOCAL DEVELOPMENT PLACEHOLDER (the
+# same values as deploy/compose.yaml), not a secret. Never use this overlay
+# outside a throwaway local or CI cluster.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: hookrelay
+
+resources:
+  - namespace.yaml
+  - ../../base
+  - postgres.yaml
+  - fakereceiver.yaml
+  - networkpolicy.yaml
+
+# `kind load docker-image hookrelay:kind` puts this image on the node;
+# imagePullPolicy IfNotPresent (set in the manifests) then uses it.
+images:
+  - name: hookrelay
+    newName: hookrelay
+    newTag: kind
+
+configMapGenerator:
+  - name: relay-config
+    behavior: merge
+    literals:
+      # fakereceiver is plain http on a cluster-internal (RFC 1918) address.
+      - RELAY_ALLOW_INSECURE_TARGETS=true
+      # Short timings keep the smoke test fast. Lease = 2 x attempt timeout
+      # = 16s, so a killed worker's deliveries are reaped about 16s after claim.
+      - RELAY_CONCURRENCY=4
+      - RELAY_ATTEMPT_TIMEOUT=8s
+      - RELAY_REAP_EVERY=1s
+      - RELAY_POLL_INTERVAL=200ms
+      - RELAY_RETRY_SCHEDULE=0s,1s,2s,5s,10s,30s,1m,5m
+      - RELAY_RATE_LIMIT_RPS=500
+      - RELAY_RATE_LIMIT_BURST=1000
+
+secretGenerator:
+  - name: relay-secrets
+    options:
+      labels:
+        app.kubernetes.io/name: relay
+        app.kubernetes.io/part-of: hookrelay
+    literals:
+      - RELAY_DATABASE_URL=postgres://relay:relay-local-dev@postgres:5432/relay?sslmode=disable
+      # base64("hookrelay-dev-only-not-a-secret!"): 32 bytes, dev only. Generate a
+      # real key with `openssl rand -base64 32` anywhere else.
+      - RELAY_SECRETS_KEY=aG9va3JlbGF5LWRldi1vbmx5LW5vdC1hLXNlY3JldCE=
+  - name: postgres-credentials
+    options:
+      labels:
+        app.kubernetes.io/name: postgres
+        app.kubernetes.io/part-of: hookrelay
+    literals:
+      - POSTGRES_USER=relay
+      - POSTGRES_PASSWORD=relay-local-dev
+      - POSTGRES_DB=relay
