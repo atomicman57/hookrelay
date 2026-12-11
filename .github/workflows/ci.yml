@@ -115,7 +115,7 @@ jobs:
       - run: kubectl apply -k deploy/k8s/overlays/kind
 
   terraform:
-    if: false # milestone 12: infra/terraform is written but has never been validated
+    if: false # milestone 12: infra/terraform validates locally; job not enabled yet (CI has never run)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:

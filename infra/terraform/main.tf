@@ -1,7 +1,7 @@
 # HookRelay on AWS: ECS Fargate (api + worker services) + RDS Postgres +
 # Secrets Manager + ALB + CloudWatch Logs (blueprint 9).
 #
-# UNVALIDATED: written by hand, never run through `terraform validate` or applied.
+# Validated locally (terraform fmt, init -backend=false, validate, tflint); never planned or applied.
 
 locals {
   name = "hookrelay-${var.env}"

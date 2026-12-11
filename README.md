@@ -54,7 +54,7 @@ enough to read in an afternoon. **If you need this in production tomorrow, use R
 | Telemetry: slog + trace ids, OTel setup, 8 metrics | Implemented; spans on API/HTTP client only (no per-attempt spans yet) | `internal/telemetry` |
 | Fake flaky receiver | Implemented (ok/500/429/slow/410/flaky, verifies signatures) | `cmd/fakereceiver` |
 | Dockerfile, compose, Makefile, CI | Compose configuration and image build checked locally; CI has not run | `deploy/`, `.github/workflows/ci.yml` |
-| Terraform (ECS Fargate, RDS, Secrets Manager, ALB) | Written by hand, **never validated or applied** | `infra/terraform` |
+| Terraform (ECS Fargate, RDS, Secrets Manager, ALB) | Validated locally (`fmt`, `init -backend=false`, `validate`, `tflint`); **never planned or applied** | `infra/terraform` |
 | Kustomize + kind, e2e, chaos, benchmarks, release workflow | Later milestones (blueprint steps 9–13) | – |
 
 There are no benchmark numbers in this repository yet, and nothing has been deployed.
@@ -141,7 +141,7 @@ internal/testutil    Testcontainers harness: one container per package, one data
 api/openapi.yaml     API contract (a test keeps it in sync with routes.go)
 deploy/              Dockerfile, compose.yaml
 observability/       Prometheus config, 3 alerts, Grafana dashboard
-infra/terraform/     ECS Fargate + RDS + Secrets Manager + ALB (unvalidated)
+infra/terraform/     ECS Fargate + RDS + Secrets Manager + ALB (validated, never applied)
 docs/                architecture, runbook (stub), ADRs
 ```
 
