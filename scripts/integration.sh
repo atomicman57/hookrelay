@@ -20,6 +20,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 "${compose[@]}" build migrate
+"${compose[@]}" pull --quiet postgres
 "${compose[@]}" up -d --pull never --wait --wait-timeout 120
 port() { "${compose[@]}" port "$1" "$2" | head -1 | sed 's/.*://'; }
 export HOOKRELAY_E2E_API="http://127.0.0.1:$(port relay 8080)"
