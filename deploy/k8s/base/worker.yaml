@@ -1,0 +1,84 @@
+# Worker role: claims and delivers webhooks. It still serves /healthz, /readyz
+# and /metrics on :8080 (ops-only, no API routes).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: relay-worker
+  labels:
+    app.kubernetes.io/name: relay
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: hookrelay
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: relay
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: relay
+        app.kubernetes.io/component: worker
+        app.kubernetes.io/part-of: hookrelay
+    spec:
+      serviceAccountName: relay
+      automountServiceAccountToken: false
+      # On SIGTERM the worker stops claiming, lets in-flight attempts finish for
+      # RELAY_SOFT_STOP (20s), then releases unfinished leases (up to 5s).
+      # 40s leaves headroom before SIGKILL. A worker killed harder than that is
+      # recovered by the reaper once its leases expire (ADR-0002).
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532 # distroless "nonroot"
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: relay
+              app.kubernetes.io/component: worker
+      containers:
+        - name: relay
+          image: hookrelay
+          imagePullPolicy: IfNotPresent
+          # RELAY_WORKER_ID defaults to <hostname>-<pid>, unique per pod.
+          args: ["serve", "-roles", "worker"]
+          envFrom:
+            - configMapRef:
+                name: relay-config
+            - secretRef:
+                name: relay-secrets
+          ports:
+            - name: http
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

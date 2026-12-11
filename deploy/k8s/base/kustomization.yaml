@@ -1,0 +1,27 @@
+# HookRelay base: namespace-agnostic. An overlay sets the namespace, the image
+# tag and provides the `relay-secrets` Secret (see README.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - serviceaccount.yaml
+  - migrate-job.yaml
+  - api.yaml
+  - worker.yaml
+  - pdb.yaml
+  - networkpolicy.yaml
+
+configMapGenerator:
+  - name: relay-config
+    options:
+      labels:
+        app.kubernetes.io/name: relay
+        app.kubernetes.io/part-of: hookrelay
+    literals:
+      - RELAY_HTTP_ADDR=:8080
+      - RELAY_LOG_LEVEL=info
+      - RELAY_CONCURRENCY=16
+      - RELAY_ATTEMPT_TIMEOUT=15s
+      # Drain window on SIGTERM. terminationGracePeriodSeconds (40s) covers it
+      # plus the lease release and HTTP shutdown.
+      - RELAY_SOFT_STOP=20s

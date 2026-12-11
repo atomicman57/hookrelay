@@ -1,0 +1,114 @@
+# Default deny for every HookRelay pod, then explicit allows. Policies are
+# additive: an overlay adds rules for its own in-cluster dependencies.
+# Kubelet probes are not affected: NetworkPolicy cannot block a pod's own node.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hookrelay-default-deny
+  labels:
+    app.kubernetes.io/part-of: hookrelay
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: hookrelay
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hookrelay-allow-dns
+  labels:
+    app.kubernetes.io/part-of: hookrelay
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: hookrelay
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+---
+# Every relay process (api, worker, migrate, one-off admin Jobs) needs Postgres.
+# The database may live outside the cluster (e.g. RDS), so the destination is
+# not restricted here; narrow it with an ipBlock or podSelector per environment.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-allow-postgres-egress
+  labels:
+    app.kubernetes.io/name: relay
+    app.kubernetes.io/part-of: hookrelay
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: relay
+  policyTypes: [Egress]
+  egress:
+    - ports:
+        - { protocol: TCP, port: 5432 }
+---
+# :8080 serves the API on api pods and only /healthz, /readyz and /metrics on
+# worker pods. Open to any source so ingress controllers and Prometheus work
+# wherever they run; restrict per environment if needed.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-allow-http-ingress
+  labels:
+    app.kubernetes.io/name: relay
+    app.kubernetes.io/part-of: hookrelay
+spec:
+  podSelector:
+    matchExpressions:
+      - { key: app.kubernetes.io/name, operator: In, values: [relay] }
+      - { key: app.kubernetes.io/component, operator: In, values: [api, worker] }
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - { protocol: TCP, port: 8080 }
+---
+# Workers deliver webhooks to arbitrary customer URLs (any port), so egress to
+# public addresses is open. Private, CGNAT and link-local ranges (including the
+# cloud metadata endpoint) are excluded as defence in depth; the application
+# also refuses them at dial time unless RELAY_ALLOW_INSECURE_TARGETS is set.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-worker-allow-webhook-egress
+  labels:
+    app.kubernetes.io/name: relay
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: hookrelay
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: relay
+      app.kubernetes.io/component: worker
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fc00::/7
+              - fe80::/10
+              - ::1/128
+      ports:
+        - protocol: TCP
