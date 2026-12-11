@@ -50,6 +50,13 @@ func TestMigrationsUpDown(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename IN ('tenants','endpoints','messages','deliveries','delivery_attempts')`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("tables left after down: %d (%v)", n, err)
 	}
+	var enumExists bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_type WHERE typname='delivery_state')`).Scan(&enumExists); err != nil || enumExists {
+		t.Fatalf("enum remains: %v %v", enumExists, err)
+	}
+	if up, err := store.MigrateUp(ctx, pool); err != nil || len(up) != 1 {
+		t.Fatalf("up after down: %v %v", up, err)
+	}
 }
 
 // TDD test (1), store level: concurrent claims never double-assign. Run with -race.
@@ -251,7 +258,7 @@ func TestPublishFanOutAndIdempotency(t *testing.T) {
 	if err != nil || !first.Created || first.Deliveries != 2 {
 		t.Fatalf("first publish = %+v, %v", first, err)
 	}
-	ds, err := s.Q.ListDeliveriesForMessage(ctx, first.Message.ID)
+	ds, err := s.Q.ListDeliveriesForMessage(ctx, db.ListDeliveriesForMessageParams{MessageID: first.Message.ID, TenantID: tenant})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +324,7 @@ func TestRetryDeadAndRecoverSince(t *testing.T) {
 	if err := pool.QueryRow(ctx, `UPDATE deliveries SET finished_at = now() WHERE id = (SELECT id FROM deliveries LIMIT 1) RETURNING id`).Scan(&recent); err != nil {
 		t.Fatal(err)
 	}
-	n, err := s.Q.RecoverSince(ctx, db.RecoverSinceParams{EndpointID: ep, Since: time.Now().Add(-time.Hour)})
+	n, err := s.Q.RecoverSince(ctx, db.RecoverSinceParams{TenantID: endpointTenant(t, pool, ep), EndpointID: ep, Since: time.Now().Add(-time.Hour)})
 	if err != nil || n != 1 {
 		t.Fatalf("recover since 1h requeued %d, %v", n, err)
 	}
@@ -328,10 +335,10 @@ func TestRetryDeadAndRecoverSince(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT id FROM deliveries WHERE state='dead' LIMIT 1`).Scan(&old); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := s.Q.RetryDeadDelivery(ctx, old); err != nil || n != 1 {
+	if n, err := s.Q.RetryDeadDelivery(ctx, db.RetryDeadDeliveryParams{ID: old, TenantID: endpointTenant(t, pool, ep)}); err != nil || n != 1 {
 		t.Fatalf("retry dead = %d, %v", n, err)
 	}
-	if n, _ := s.Q.RetryDeadDelivery(ctx, old); n != 0 {
+	if n, _ := s.Q.RetryDeadDelivery(ctx, db.RetryDeadDeliveryParams{ID: old, TenantID: endpointTenant(t, pool, ep)}); n != 0 {
 		t.Fatal("retrying a non-dead delivery must be a no-op")
 	}
 }
@@ -418,4 +425,13 @@ func expireLeases(t *testing.T, pool *pgxpool.Pool) {
 	if _, err := pool.Exec(t.Context(), `UPDATE deliveries SET lease_expires_at = now() - interval '1 second' WHERE state = 'running'`); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func endpointTenant(t *testing.T, pool *pgxpool.Pool, ep uuid.UUID) uuid.UUID {
+	t.Helper()
+	var id uuid.UUID
+	if err := pool.QueryRow(t.Context(), `SELECT tenant_id FROM endpoints WHERE id=$1`, ep).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
 }

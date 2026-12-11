@@ -2,9 +2,7 @@ package httpapi
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -31,9 +29,7 @@ func requestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get(RequestIDHeader)
 		if id == "" || len(id) > 128 {
-			b := make([]byte, 8)
-			_, _ = rand.Read(b)
-			id = hex.EncodeToString(b)
+			id = uuid.NewString()
 		}
 		w.Header().Set(RequestIDHeader, id)
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), keyRequestID, id)))
@@ -42,15 +38,15 @@ func requestID(next http.Handler) http.Handler {
 
 func recoverer(log *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer func() {
+		defer func(ctx context.Context) {
 			if v := recover(); v != nil {
 				if v == http.ErrAbortHandler { //nolint:errorlint // sentinel compared by identity, as net/http does
 					panic(v)
 				}
-				log.ErrorContext(r.Context(), "panic in handler", "panic", v, "path", r.URL.Path)
+				log.ErrorContext(ctx, "panic in handler", "request_id", w.Header().Get(RequestIDHeader))
 				writeError(w, http.StatusInternalServerError, "internal", "internal error")
 			}
-		}()
+		}(r.Context())
 		next.ServeHTTP(w, r)
 	})
 }
@@ -61,8 +57,18 @@ type statusWriter struct {
 }
 
 func (s *statusWriter) WriteHeader(code int) {
+	if s.status != 0 {
+		return
+	}
 	s.status = code
 	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusWriter) Write(body []byte) (int, error) {
+	if s.status == 0 {
+		s.WriteHeader(http.StatusOK)
+	}
+	return s.ResponseWriter.Write(body)
 }
 
 func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
@@ -70,13 +76,16 @@ func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 func accessLog(log *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		sw := &statusWriter{ResponseWriter: w}
 		next.ServeHTTP(sw, r)
 		if r.URL.Path == "/healthz" || r.URL.Path == "/metrics" {
 			return
 		}
+		if sw.status == 0 {
+			sw.status = http.StatusOK
+		}
 		rid, _ := r.Context().Value(keyRequestID).(string)
-		log.InfoContext(r.Context(), "http request", "method", r.Method, "path", r.URL.Path,
+		log.InfoContext(r.Context(), "http request", "method", r.Method, "route", r.Pattern,
 			"status", sw.status, "duration_ms", time.Since(start).Milliseconds(), "request_id", rid)
 	})
 }
@@ -91,13 +100,13 @@ func HashAPIKey(key string) []byte {
 func authenticate(d Deps, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || strings.TrimSpace(key) == "" {
-			writeError(w, http.StatusUnauthorized, "unauthorized", "missing bearer API key")
+		if !ok || key == "" || strings.ContainsAny(key, " \t\r\n") || len(key) > 1024 {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid bearer API key")
 			return
 		}
-		t, err := d.Store.Q.GetTenantByAPIKeyHash(r.Context(), HashAPIKey(strings.TrimSpace(key)))
+		t, err := d.Store.Q.GetTenantByAPIKeyHash(r.Context(), HashAPIKey(key))
 		if store.IsNotFound(err) {
-			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid API key")
+			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid bearer API key")
 			return
 		}
 		if err != nil {
@@ -120,27 +129,49 @@ type limiter struct {
 	mu    sync.Mutex
 	r     rate.Limit
 	burst int
-	m     map[uuid.UUID]*rate.Limiter
+	m     map[uuid.UUID]limiterEntry
 }
 
 func newLimiter(r rate.Limit, burst int) *limiter {
-	return &limiter{r: r, burst: burst, m: map[uuid.UUID]*rate.Limiter{}}
+	return &limiter{r: r, burst: burst, m: map[uuid.UUID]limiterEntry{}}
+}
+
+// Ten minutes of inactivity permits eviction without a background goroutine.
+const maxTenantLimiters = 10000
+
+type limiterEntry struct {
+	bucket  *rate.Limiter
+	touched time.Time
 }
 
 func (l *limiter) get(id uuid.UUID) *rate.Limiter {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	lim, ok := l.m[id]
-	if !ok {
-		lim = rate.NewLimiter(l.r, l.burst)
-		l.m[id] = lim
+	now := time.Now()
+	if entry, ok := l.m[id]; ok {
+		entry.touched = now
+		l.m[id] = entry
+		return entry.bucket
 	}
-	return lim
+	if len(l.m) >= maxTenantLimiters {
+		for key, entry := range l.m {
+			if now.Sub(entry.touched) > 10*time.Minute && entry.bucket.TokensAt(now) >= float64(l.burst) {
+				delete(l.m, key)
+			}
+		}
+		if len(l.m) >= maxTenantLimiters {
+			return nil
+		} // fail closed; never reset active tenants' budgets
+	}
+	bucket := rate.NewLimiter(l.r, l.burst)
+	l.m[id] = limiterEntry{bucket: bucket, touched: now}
+	return bucket
 }
 
 func (l *limiter) wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !l.get(tenantID(r)).Allow() {
+		bucket := l.get(tenantID(r))
+		if bucket == nil || !bucket.Allow() {
 			w.Header().Set("Retry-After", "1")
 			writeError(w, http.StatusTooManyRequests, "rate_limited", "slow down")
 			return

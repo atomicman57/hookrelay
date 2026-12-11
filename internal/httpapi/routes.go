@@ -23,14 +23,14 @@ func routes(d Deps) []route {
 
 		{"POST /v1/endpoints", true, lim.wrap(createEndpoint(d))},
 		{"GET /v1/endpoints/{id}", true, lim.wrap(getEndpoint(d))},
-		{"PATCH /v1/endpoints/{id}", true, notImplemented("enable/disable and secret rotation")},
-		{"POST /v1/endpoints/{id}/recover", true, notImplemented("recover-since replay (store.Q.RecoverSince exists)")},
+		{"PATCH /v1/endpoints/{id}", true, lim.wrap(requireOwnership(d, true, notImplemented("enable/disable and secret rotation")))},
+		{"POST /v1/endpoints/{id}/recover", true, lim.wrap(requireOwnership(d, true, notImplemented("recover-since replay (store.Q.RecoverSince exists)")))},
 
 		{"POST /v1/messages", true, lim.wrap(createMessage(d))},
 		{"GET /v1/messages/{id}", true, lim.wrap(getMessage(d))},
 
-		{"GET /v1/deliveries", true, notImplemented("list deliveries (store.Q.ListDeadDeliveries exists)")},
-		{"POST /v1/deliveries/{id}/retry", true, notImplemented("retry dead delivery (store.Q.RetryDeadDelivery exists)")},
+		{"GET /v1/deliveries", true, lim.wrap(notImplemented("list deliveries (store.Q.ListDeadDeliveries exists)"))},
+		{"POST /v1/deliveries/{id}/retry", true, lim.wrap(requireOwnership(d, false, notImplemented("retry dead delivery (store.Q.RetryDeadDelivery exists)")))},
 	}
 }
 

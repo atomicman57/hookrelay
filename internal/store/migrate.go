@@ -22,7 +22,7 @@ func provider(pool *pgxpool.Pool) (*goose.Provider, func() error, error) {
 	sqlDB := stdlib.OpenDBFromPool(pool)
 	p, err := goose.NewProvider(goose.DialectPostgres, sqlDB, sub)
 	if err != nil {
-		_ = sqlDB.Close()
+		_ = sqlDB.Close() // provider creation failed; preserve the primary error
 		return nil, nil, fmt.Errorf("goose provider: %w", err)
 	}
 	return p, sqlDB.Close, nil
@@ -34,7 +34,7 @@ func MigrateUp(ctx context.Context, pool *pgxpool.Pool) ([]int64, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = closeDB() }()
+	defer func() { _ = closeDB() }() // releases the database/sql adapter; the pool remains caller-owned
 	res, err := p.Up(ctx)
 	return versions(res), err
 }
@@ -45,7 +45,7 @@ func MigrateDown(ctx context.Context, pool *pgxpool.Pool) ([]int64, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = closeDB() }()
+	defer func() { _ = closeDB() }() // releases the database/sql adapter; the pool remains caller-owned
 	res, err := p.DownTo(ctx, 0)
 	return versions(res), err
 }

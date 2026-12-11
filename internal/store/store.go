@@ -29,7 +29,12 @@ type Store struct {
 func Open(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("parse database url: %w", err)
+		return nil, errors.New("store: invalid database configuration")
+	}
+	cfg.ConnConfig.ConnectTimeout = 5 * time.Second
+	cfg.HealthCheckPeriod = 30 * time.Second
+	if cfg.MaxConns > 32 {
+		cfg.MaxConns = 32
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -62,7 +67,7 @@ func (s *Store) Claim(ctx context.Context, workerID string, batch int, lease tim
 	return s.Q.ClaimDeliveries(ctx, db.ClaimDeliveriesParams{
 		WorkerID: workerID,
 		Lease:    pgtype.Interval{Microseconds: lease.Microseconds(), Valid: true},
-		Batch:    int32(min(batch, 1<<20)), //nolint:gosec // bounded above
+		Batch:    int32(max(0, min(batch, 1<<20))), //nolint:gosec // bounded above
 	})
 }
 
@@ -87,7 +92,7 @@ func (s *Store) Finish(ctx context.Context, f Finish) (ok bool, err error) {
 // Reap runs ReapExpired: expired leases go back to queued, or to dead when
 // attempt >= maxAttempts. Safe on every replica (SKIP LOCKED, batch of 100).
 func (s *Store) Reap(ctx context.Context, maxAttempts int) ([]db.ReapExpiredRow, error) {
-	return s.Q.ReapExpired(ctx, int32(min(maxAttempts, 1<<20))) //nolint:gosec // bounded above
+	return s.Q.ReapExpired(ctx, int32(max(1, min(maxAttempts, 1<<20)))) //nolint:gosec // bounded above
 }
 
 // ReleaseRunning hands back every lease held by workerID with attempt-1.

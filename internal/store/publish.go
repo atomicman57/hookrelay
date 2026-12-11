@@ -7,12 +7,16 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/atomicman57/hookrelay/internal/store/db"
 )
 
-// ErrIdempotencyConflict: the Idempotency-Key was already used with a different request body.
+// ErrIdempotencyConflict means the key was already used with a different request.
 var ErrIdempotencyConflict = errors.New("idempotency key reused with a different request")
+
+// ErrInvalidPayload means Postgres cannot represent the submitted JSON data.
+var ErrInvalidPayload = errors.New("store: payload is not representable in Postgres JSON")
 
 // PublishInput is one POST /v1/messages.
 type PublishInput struct {
@@ -56,6 +60,13 @@ func (s *Store) Publish(ctx context.Context, in PublishInput) (PublishResult, er
 			return nil
 		}
 		if err != nil {
+			var dataErr *pgconn.PgError
+			if errors.As(err, &dataErr) {
+				switch dataErr.Code {
+				case "22003", "22021", "22P02", "22P05":
+					return ErrInvalidPayload
+				}
+			}
 			return fmt.Errorf("insert message: %w", err)
 		}
 		n, err := q.FanOutDeliveries(ctx, db.FanOutDeliveriesParams{

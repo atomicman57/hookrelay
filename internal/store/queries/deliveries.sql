@@ -55,14 +55,18 @@ INSERT INTO deliveries (message_id, endpoint_id, trace_context)
 SELECT sqlc.arg(message_id), e.id, sqlc.narg(trace_context)
 FROM endpoints e
 WHERE e.tenant_id = sqlc.arg(tenant_id) AND e.disabled_at IS NULL
+  AND EXISTS (SELECT 1 FROM messages m WHERE m.id = sqlc.arg(message_id) AND m.tenant_id = e.tenant_id)
   AND (cardinality(e.event_types) = 0 OR sqlc.arg(event_type)::text = ANY(e.event_types))
 ON CONFLICT (message_id, endpoint_id) DO NOTHING;
 
+-- Worker-only queries below (claims/results/maintenance) intentionally span tenants.
+-- API reads and mutations must use the tenant-scoped queries.
 -- name: GetDelivery :one
 SELECT * FROM deliveries WHERE id = $1;
 
 -- name: ListDeliveriesForMessage :many
-SELECT * FROM deliveries WHERE message_id = $1 ORDER BY created_at, id;
+SELECT d.* FROM deliveries d JOIN messages m ON m.id = d.message_id
+WHERE d.message_id = sqlc.arg(message_id) AND m.tenant_id = sqlc.arg(tenant_id) ORDER BY d.created_at, d.id;
 
 -- name: ListDeadDeliveries :many
 SELECT d.* FROM deliveries d
@@ -75,12 +79,14 @@ LIMIT sqlc.arg(max_rows);
 -- name: RetryDeadDelivery :execrows
 -- dead -> queued on the same row. attempt is reset so the delivery gets a fresh budget.
 UPDATE deliveries SET state = 'queued', run_at = now(), attempt = 0, finished_at = NULL
-WHERE id = $1 AND state = 'dead';
+WHERE deliveries.id = sqlc.arg(id) AND deliveries.state = 'dead'
+ AND EXISTS (SELECT 1 FROM endpoints e WHERE e.id = deliveries.endpoint_id AND e.tenant_id = sqlc.arg(tenant_id));
 
 -- name: RecoverSince :execrows
 -- The post-outage button: requeue every dead delivery for an endpoint that died since a time.
 UPDATE deliveries SET state = 'queued', run_at = now(), attempt = 0, finished_at = NULL
-WHERE endpoint_id = sqlc.arg(endpoint_id) AND state = 'dead' AND finished_at >= sqlc.arg(since)::timestamptz;
+WHERE deliveries.endpoint_id = sqlc.arg(endpoint_id) AND deliveries.state = 'dead' AND finished_at >= sqlc.arg(since)::timestamptz
+ AND EXISTS (SELECT 1 FROM endpoints e WHERE e.id = deliveries.endpoint_id AND e.tenant_id = sqlc.arg(tenant_id));
 
 -- name: DeleteFinishedBefore :execrows
 -- Cleaner (retention). Batched and SKIP LOCKED so it is safe on every replica.
@@ -108,3 +114,10 @@ FROM deliveries WHERE state = 'queued' AND run_at <= now();
 
 -- name: Notify :exec
 SELECT pg_notify('relay', '');
+
+-- name: GetTenantDelivery :one
+-- API ownership check, separate from GetDelivery used by trusted workers.
+SELECT d.* FROM deliveries d
+JOIN messages m ON m.id = d.message_id
+JOIN endpoints e ON e.id = d.endpoint_id
+WHERE d.id = sqlc.arg(id) AND m.tenant_id = sqlc.arg(tenant_id) AND e.tenant_id = sqlc.arg(tenant_id);

@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"time"
@@ -31,7 +33,7 @@ type apiError struct {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_ = json.NewEncoder(w).Encode(v) // headers are sent; a client disconnect cannot be reported in another response
 }
 
 func writeError(w http.ResponseWriter, status int, code, msg string) {
@@ -41,12 +43,36 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) error {
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" {
+		return errContentType
+	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return fmt.Errorf("invalid JSON body: %w", err)
 	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return fmt.Errorf("trailing JSON: %w", err)
+		}
+		return errors.New("multiple JSON documents")
+	}
 	return nil
+}
+
+var errContentType = errors.New("Content-Type must be application/json")
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var large *http.MaxBytesError
+	switch {
+	case errors.As(err, &large):
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "body exceeds 256 KiB")
+	case errors.Is(err, errContentType):
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", errContentType.Error())
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+	}
 }
 
 func healthz() http.Handler {
@@ -73,7 +99,7 @@ func readyz(d Deps) http.Handler {
 
 func notImplemented(what string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		// TODO: build step 7 (blueprint 11): circuit breaker wired into claim + retry/recover endpoints.
+		// Planned build step 7 (blueprint 11): circuit breaker wired into claim + retry/recover endpoints.
 		writeError(w, http.StatusNotImplemented, "not_implemented", what+": not implemented yet")
 	})
 }
@@ -106,7 +132,7 @@ func validateURL(raw string, allowInsecure bool) error {
 		return errors.New("url too long")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.User != nil {
+	if err != nil || u.Hostname() == "" || u.User != nil {
 		return errors.New("url must be absolute, with a host and no credentials")
 	}
 	switch {
@@ -123,7 +149,7 @@ func createEndpoint(d Deps) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in endpointIn
 		if err := decode(w, r, &in); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			writeDecodeError(w, err)
 			return
 		}
 		if err := validateURL(in.URL, d.AllowInsecureTargets); err != nil {
@@ -205,7 +231,8 @@ type messageOut struct {
 const IdempotencyKeyHeader = "Idempotency-Key"
 
 // requestHash identifies "the same request" for idempotency: event type plus
-// whitespace-insensitive JSON payload.
+// JSON payload canonicalised by decoding with UseNumber and encoding sorted object
+// keys. Number spellings remain significant (1 differs from 1.0); no float rounding.
 func requestHash(eventType string, compactPayload []byte) []byte {
 	h := sha256.New()
 	h.Write([]byte(eventType))
@@ -227,13 +254,13 @@ func traceCarrier(ctx context.Context) []byte {
 func createMessage(d Deps) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := r.Header.Get(IdempotencyKeyHeader)
-		if key == "" || len(key) > 255 {
+		if !validIdempotencyKey(key) {
 			writeError(w, http.StatusBadRequest, "idempotency_key_required", "Idempotency-Key header (1-255 chars) is required")
 			return
 		}
 		var in messageIn
 		if err := decode(w, r, &in); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			writeDecodeError(w, err)
 			return
 		}
 		var compact bytes.Buffer
@@ -241,11 +268,27 @@ func createMessage(d Deps) http.Handler {
 			writeError(w, http.StatusBadRequest, "invalid_request", "event_type (1-255 chars) and a JSON object payload are required")
 			return
 		}
+		var value any
+		decoder := json.NewDecoder(bytes.NewReader(compact.Bytes()))
+		decoder.UseNumber()
+		if err := decoder.Decode(&value); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		canonical, err := json.Marshal(value)
+		if err != nil {
+			writeDecodeError(w, err)
+			return
+		}
 		res, err := d.Store.Publish(r.Context(), store.PublishInput{
 			TenantID: tenantID(r), EventType: in.EventType, Payload: compact.Bytes(),
-			IdempotencyKey: key, RequestHash: requestHash(in.EventType, compact.Bytes()),
+			IdempotencyKey: key, RequestHash: requestHash(in.EventType, canonical),
 			TraceContext: traceCarrier(r.Context()), Notify: d.Notify,
 		})
+		if errors.Is(err, store.ErrInvalidPayload) {
+			writeError(w, http.StatusBadRequest, "invalid_request", "payload cannot be represented as Postgres JSON")
+			return
+		}
 		if errors.Is(err, store.ErrIdempotencyConflict) {
 			writeError(w, http.StatusConflict, "idempotency_conflict", "Idempotency-Key was already used with a different request")
 			return
@@ -284,7 +327,7 @@ func getMessage(d Deps) http.Handler {
 }
 
 func writeMessage(w http.ResponseWriter, r *http.Request, d Deps, status int, m db.Message) {
-	ds, err := d.Store.Q.ListDeliveriesForMessage(r.Context(), m.ID)
+	ds, err := d.Store.Q.ListDeliveriesForMessage(r.Context(), db.ListDeliveriesForMessageParams{MessageID: m.ID, TenantID: tenantID(r)})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "could not load deliveries")
 		return
@@ -295,4 +338,16 @@ func writeMessage(w http.ResponseWriter, r *http.Request, d Deps, status int, m 
 			Attempt: x.Attempt, RunAt: x.RunAt, FinishedAt: x.FinishedAt})
 	}
 	writeJSON(w, status, out)
+}
+
+func validIdempotencyKey(key string) bool {
+	if len(key) == 0 || len(key) > 255 {
+		return false
+	}
+	for _, c := range key {
+		if c < 33 || c > 126 {
+			return false
+		}
+	}
+	return true
 }
