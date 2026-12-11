@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -87,31 +88,46 @@ func NewPool(t testing.TB) *pgxpool.Pool {
 	return pool
 }
 
+// NewDSN creates a brand-new empty database and returns its connection string
+// (for tests that drive the relay binary's own open/migrate path).
+func NewDSN(t testing.TB) string {
+	t.Helper()
+	name := newDatabase(t)
+	if u, err := url.Parse(adminDSN); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+		u.Path = "/" + name
+		return u.String()
+	}
+	return adminDSN + " dbname=" + name // keyword/value DSN
+}
+
 // NewEmptyPool returns a pool on a brand-new database with no migrations applied.
 func NewEmptyPool(t testing.TB) *pgxpool.Pool {
 	t.Helper()
-	if adminDSN == "" {
-		t.Skip(skipReason)
-	}
-	ctx := context.Background()
-	name := "t_" + randHex(8)
-	exec(t, adminDSN, "CREATE DATABASE "+name)
-
+	name := newDatabase(t)
 	cfg, err := pgxpool.ParseConfig(adminDSN)
 	if err != nil {
 		t.Fatalf("parse dsn: %v", err)
 	}
 	cfg.ConnConfig.Database = name
 	cfg.MaxConns = 60 // the concurrency tests run 50 claimers
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("open test pool: %v", err)
 	}
-	t.Cleanup(func() {
-		pool.Close()
-		exec(t, adminDSN, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
-	})
+	t.Cleanup(pool.Close) // runs before the DROP registered by newDatabase (LIFO)
 	return pool
+}
+
+// newDatabase creates a uniquely named database and drops it when the test ends.
+func newDatabase(t testing.TB) string {
+	t.Helper()
+	if adminDSN == "" {
+		t.Skip(skipReason)
+	}
+	name := "t_" + randHex(8)
+	exec(t, adminDSN, "CREATE DATABASE "+name)
+	t.Cleanup(func() { exec(t, adminDSN, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)") })
+	return name
 }
 
 func exec(t testing.TB, dsn, sql string) {
