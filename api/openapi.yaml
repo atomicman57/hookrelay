@@ -44,7 +44,11 @@ paths:
         "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Endpoint" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "415": { $ref: "#/components/responses/Error" }
   /v1/endpoints/{id}:
     parameters:
       - { $ref: "#/components/parameters/Id" }
@@ -53,7 +57,10 @@ paths:
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Endpoint" } } } }
         "401": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
     patch:
       summary: Enable/disable or rotate the secret (501 today)
       requestBody:
@@ -65,8 +72,12 @@ paths:
                 disabled: { type: boolean }
                 rotate_secret: { type: boolean, description: Old secret keeps signing for 24h }
       responses:
+        "404": { $ref: "#/components/responses/Error" }
         "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Endpoint" } } } }
         "401": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
         "501": { $ref: "#/components/responses/Error" }
   /v1/endpoints/{id}/recover:
     parameters:
@@ -76,8 +87,12 @@ paths:
       parameters:
         - { name: since, in: query, required: true, schema: { type: string, format: date-time } }
       responses:
+        "404": { $ref: "#/components/responses/Error" }
         "202": { description: Re-queued, content: { application/json: { schema: { type: object, properties: { requeued: { type: integer } } } } } }
         "401": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
         "501": { $ref: "#/components/responses/Error" }
   /v1/messages:
     post:
@@ -86,8 +101,8 @@ paths:
         - name: Idempotency-Key
           in: header
           required: true
-          schema: { type: string, minLength: 1, maxLength: 255 }
-          description: Same key + same body returns the original (200); same key + different body is 409.
+          schema: { type: string, minLength: 1, maxLength: 255, pattern: "^[!-~]+$" }
+          description: Same key + canonical event type/payload returns the original (200); different content is 409. Object keys sort recursively; numeric spellings remain significant.
       requestBody:
         required: true
         content:
@@ -98,8 +113,12 @@ paths:
         "200": { description: Idempotent replay of an earlier identical request, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "415": { $ref: "#/components/responses/Error" }
   /v1/messages/{id}:
     parameters:
       - { $ref: "#/components/parameters/Id" }
@@ -108,7 +127,10 @@ paths:
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } }
         "401": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
   /v1/deliveries:
     get:
       summary: Inspect deliveries, e.g. ?state=dead&endpoint_id=... (501 today)
@@ -118,6 +140,9 @@ paths:
       responses:
         "200": { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: "#/components/schemas/Delivery" } } } } } } }
         "401": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
         "501": { $ref: "#/components/responses/Error" }
   /v1/deliveries/{id}/retry:
     parameters:
@@ -125,8 +150,12 @@ paths:
     post:
       summary: Move a dead delivery back to queued (same row, audited) (501 today)
       responses:
+        "404": { $ref: "#/components/responses/Error" }
         "202": { description: Re-queued, content: { application/json: { schema: { $ref: "#/components/schemas/Delivery" } } } }
         "401": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
         "501": { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:

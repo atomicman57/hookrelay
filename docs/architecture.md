@@ -15,7 +15,7 @@ HookRelay delivers signed webhooks on behalf of tenants. One binary, two roles
 ```
 
 Steps 1–3 and the background loops are the engine loop, which is **not implemented
-yet** (`internal/engine/engine.go`). Everything around it is.
+yet** (`internal/engine/engine.go`). The retry/recover, endpoint mutation and delivery-list API handlers also remain 501.
 
 ## Domain
 
@@ -58,7 +58,7 @@ enqueue story: no outbox, no second store.
 (`webhook-id` = message id, stable across retries; `webhook-timestamp`;
 `webhook-signature: v1,<base64>` per active secret, space-separated), and posts it with a
 client that resolves DNS normally but rejects forbidden IPs **at dial time** (defeats DNS
-rebinding), refuses redirects and proxies, and reads at most 1 KB of the response.
+rebinding), refuses redirects and proxies, and retains at most 1 KB of the response, with a bounded extra 4 KB drain.
 
 Status policy (ADR-0004): 2xx success; 410 permanent and disables the endpoint;
 429/502/503/504 retry honouring `Retry-After` (capped); everything else, including 3xx

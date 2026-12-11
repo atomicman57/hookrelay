@@ -121,6 +121,7 @@ INSERT INTO deliveries (message_id, endpoint_id, trace_context)
 SELECT $1, e.id, $2
 FROM endpoints e
 WHERE e.tenant_id = $3 AND e.disabled_at IS NULL
+  AND EXISTS (SELECT 1 FROM messages m WHERE m.id = $1 AND m.tenant_id = e.tenant_id)
   AND (cardinality(e.event_types) = 0 OR $4::text = ANY(e.event_types))
 ON CONFLICT (message_id, endpoint_id) DO NOTHING
 `
@@ -180,8 +181,42 @@ const getDelivery = `-- name: GetDelivery :one
 SELECT id, message_id, endpoint_id, state, attempt, run_at, locked_by, lease_expires_at, trace_context, created_at, finished_at FROM deliveries WHERE id = $1
 `
 
+// Worker-only queries below (claims/results/maintenance) intentionally span tenants.
+// API reads and mutations must use the tenant-scoped queries.
 func (q *Queries) GetDelivery(ctx context.Context, id uuid.UUID) (Delivery, error) {
 	row := q.db.QueryRow(ctx, getDelivery, id)
+	var i Delivery
+	err := row.Scan(
+		&i.ID,
+		&i.MessageID,
+		&i.EndpointID,
+		&i.State,
+		&i.Attempt,
+		&i.RunAt,
+		&i.LockedBy,
+		&i.LeaseExpiresAt,
+		&i.TraceContext,
+		&i.CreatedAt,
+		&i.FinishedAt,
+	)
+	return i, err
+}
+
+const getTenantDelivery = `-- name: GetTenantDelivery :one
+SELECT d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at FROM deliveries d
+JOIN messages m ON m.id = d.message_id
+JOIN endpoints e ON e.id = d.endpoint_id
+WHERE d.id = $1 AND m.tenant_id = $2 AND e.tenant_id = $2
+`
+
+type GetTenantDeliveryParams struct {
+	ID       uuid.UUID
+	TenantID uuid.UUID
+}
+
+// API ownership check, separate from GetDelivery used by trusted workers.
+func (q *Queries) GetTenantDelivery(ctx context.Context, arg GetTenantDeliveryParams) (Delivery, error) {
+	row := q.db.QueryRow(ctx, getTenantDelivery, arg.ID, arg.TenantID)
 	var i Delivery
 	err := row.Scan(
 		&i.ID,
@@ -281,11 +316,17 @@ func (q *Queries) ListDeadDeliveries(ctx context.Context, arg ListDeadDeliveries
 }
 
 const listDeliveriesForMessage = `-- name: ListDeliveriesForMessage :many
-SELECT id, message_id, endpoint_id, state, attempt, run_at, locked_by, lease_expires_at, trace_context, created_at, finished_at FROM deliveries WHERE message_id = $1 ORDER BY created_at, id
+SELECT d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at FROM deliveries d JOIN messages m ON m.id = d.message_id
+WHERE d.message_id = $1 AND m.tenant_id = $2 ORDER BY d.created_at, d.id
 `
 
-func (q *Queries) ListDeliveriesForMessage(ctx context.Context, messageID uuid.UUID) ([]Delivery, error) {
-	rows, err := q.db.Query(ctx, listDeliveriesForMessage, messageID)
+type ListDeliveriesForMessageParams struct {
+	MessageID uuid.UUID
+	TenantID  uuid.UUID
+}
+
+func (q *Queries) ListDeliveriesForMessage(ctx context.Context, arg ListDeliveriesForMessageParams) ([]Delivery, error) {
+	rows, err := q.db.Query(ctx, listDeliveriesForMessage, arg.MessageID, arg.TenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -408,17 +449,19 @@ func (q *Queries) ReapExpired(ctx context.Context, maxAttempts int32) ([]ReapExp
 
 const recoverSince = `-- name: RecoverSince :execrows
 UPDATE deliveries SET state = 'queued', run_at = now(), attempt = 0, finished_at = NULL
-WHERE endpoint_id = $1 AND state = 'dead' AND finished_at >= $2::timestamptz
+WHERE deliveries.endpoint_id = $1 AND deliveries.state = 'dead' AND finished_at >= $2::timestamptz
+ AND EXISTS (SELECT 1 FROM endpoints e WHERE e.id = deliveries.endpoint_id AND e.tenant_id = $3)
 `
 
 type RecoverSinceParams struct {
 	EndpointID uuid.UUID
 	Since      time.Time
+	TenantID   uuid.UUID
 }
 
 // The post-outage button: requeue every dead delivery for an endpoint that died since a time.
 func (q *Queries) RecoverSince(ctx context.Context, arg RecoverSinceParams) (int64, error) {
-	result, err := q.db.Exec(ctx, recoverSince, arg.EndpointID, arg.Since)
+	result, err := q.db.Exec(ctx, recoverSince, arg.EndpointID, arg.Since, arg.TenantID)
 	if err != nil {
 		return 0, err
 	}
@@ -443,12 +486,18 @@ func (q *Queries) ReleaseRunning(ctx context.Context, workerID string) (int64, e
 
 const retryDeadDelivery = `-- name: RetryDeadDelivery :execrows
 UPDATE deliveries SET state = 'queued', run_at = now(), attempt = 0, finished_at = NULL
-WHERE id = $1 AND state = 'dead'
+WHERE deliveries.id = $1 AND deliveries.state = 'dead'
+ AND EXISTS (SELECT 1 FROM endpoints e WHERE e.id = deliveries.endpoint_id AND e.tenant_id = $2)
 `
 
+type RetryDeadDeliveryParams struct {
+	ID       uuid.UUID
+	TenantID uuid.UUID
+}
+
 // dead -> queued on the same row. attempt is reset so the delivery gets a fresh budget.
-func (q *Queries) RetryDeadDelivery(ctx context.Context, id uuid.UUID) (int64, error) {
-	result, err := q.db.Exec(ctx, retryDeadDelivery, id)
+func (q *Queries) RetryDeadDelivery(ctx context.Context, arg RetryDeadDeliveryParams) (int64, error) {
+	result, err := q.db.Exec(ctx, retryDeadDelivery, arg.ID, arg.TenantID)
 	if err != nil {
 		return 0, err
 	}

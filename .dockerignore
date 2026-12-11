@@ -3,3 +3,13 @@ bin
 dist
 infra/terraform/.terraform
 **/*.test
+
+.env
+.env.*
+**/*.tfstate
+**/*.tfstate.*
+**/*.tfplan
+infra/terraform/backend.tf
+coverage.*
+
+.quality-toolchain/

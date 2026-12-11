@@ -12,18 +12,25 @@ linters:
     - sqlclosecheck
     - unused
     - ineffassign
+    - errorlint
+    - revive
+    - misspell
+    - gocritic
+    - contextcheck
+    - nilerr
+    - rowserrcheck
+    - copyloopvar
+    - usestdlibvars
+    - perfsprint
   settings:
+    revive:
+      rules:
+        - name: exported
     gosec:
       excludes:
         - G104 # duplicate of errcheck
   exclusions:
     generated: lax
-    rules:
-      # Tests and the demo receiver build requests/servers deliberately.
-      - path: _test\.go
-        linters: [gosec, noctx, bodyclose] # httptest recorders have no body to close
-      - path: cmd/fakereceiver/
-        linters: [gosec]
 formatters:
   enable:
     - gofmt

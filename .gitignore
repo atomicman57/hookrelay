@@ -13,3 +13,5 @@ infra/terraform/.terraform/
 *.tfplan
 crash.log
 .DS_Store
+
+.quality-toolchain/

@@ -7,7 +7,7 @@ delivers each message to each matching endpoint with
 `Retry-After` handling, a per-endpoint circuit breaker, SSRF-safe sending and a dead state
 you can replay.
 
-> **Status: scaffold.** The storage layer, signing, API and tooling are real and tested.
+> **Status: scaffold.** The storage layer, signing, API and tooling are implemented and tested.
 > The delivery loop itself (claim → attempt → fenced finish → reap → graceful shutdown)
 > is deliberately stubbed and is being written by hand. Today, published messages are
 > stored and fanned out, but **nothing is delivered yet**. See [Status](#status).
@@ -42,26 +42,26 @@ enough to read in an afternoon. **If you need this in production tomorrow, use R
 
 | Area | State | Where |
 |---|---|---|
-| Schema + migrations (goose, embedded) | Implemented, tested up/down | `internal/store/migrations` |
+| Schema + migrations (goose, embedded) | Implemented, tested up/down/up | `internal/store/migrations` |
 | Hot-path SQL: claim, fenced finish, reap, release (sqlc) | Implemented, tested against real Postgres (50 goroutines × 5000 rows, fencing, reaper) | `internal/store/queries`, `internal/store/store.go` |
 | Transactional fan-out + `Idempotency-Key` | Implemented, tested (incl. concurrent same-key) | `internal/store/publish.go` |
 | Standard Webhooks signing/verification | Implemented; official test vector + cross-check with the official Go library | `internal/webhook/signature.go` |
 | Status classifier, `Retry-After`, SSRF dial guard, sender | Implemented, table-tested | `internal/webhook` |
 | Retry schedule + jitter, circuit-breaker math | Implemented, table-tested (pure functions) | `internal/engine/retry.go`, `circuit.go` |
 | **Engine loop: claim, attempt, fenced finish, reaper, cleaner, NOTIFY, shutdown** | **Stubbed for Blessing** (`ErrNotImplemented`), 6 ready-to-unskip TDD tests | `internal/engine/engine.go` |
-| REST API: endpoints, messages, health, metrics | Implemented: `POST/GET /v1/endpoints`, `POST/GET /v1/messages`, `/healthz`, `/readyz`, `/metrics` | `internal/httpapi` |
+| REST API: endpoints, messages, health, metrics | Implemented: `POST /v1/endpoints`, `GET /v1/endpoints/{id}`, `POST /v1/messages`, `GET /v1/messages/{id}`, `/healthz`, `/readyz`, `/metrics` | `internal/httpapi` |
 | REST API: PATCH endpoint, recover, list deliveries, retry | Routed, return `501` (queries already exist) | `internal/httpapi/routes.go` |
 | Telemetry: slog + trace ids, OTel setup, 8 metrics | Implemented; spans on API/HTTP client only (no per-attempt spans yet) | `internal/telemetry` |
 | Fake flaky receiver | Implemented (ok/500/429/slow/410/flaky, verifies signatures) | `cmd/fakereceiver` |
-| Dockerfile, compose, Makefile, CI | Written; image build and CI not yet run (see below) | `deploy/`, `.github/workflows/ci.yml` |
-| Terraform (ECS Fargate, RDS, Secrets Manager, ALB) | Written by hand, **never validated or applied** | `infra/terraform` |
+| Dockerfile, compose, Makefile, CI | Compose configuration and image build checked locally; CI has not run | `deploy/`, `.github/workflows/ci.yml` |
+| Terraform (ECS Fargate, RDS, Secrets Manager, ALB) | Validated locally (`fmt`, `init -backend=false`, `validate`, `tflint`); **never planned or applied** | `infra/terraform` |
 | Kustomize + kind, e2e, chaos, benchmarks, release workflow | Later milestones (blueprint steps 9–13) | – |
 
 There are no benchmark numbers in this repository yet, and nothing has been deployed.
 
 ## Quickstart
 
-Requirements: Go 1.27, Docker (for the compose stack and the database tests).
+Requirements: Go 1.27.5 or newer, golangci-lint 2.16.0, Docker (for the compose stack and the database tests).
 `sqlc` and `goose` are pinned in `go.mod` as tools, so there is nothing else to install.
 
 ```sh
@@ -73,7 +73,7 @@ make seed       # create a demo tenant; prints its API key once
 make down
 ```
 
-`docker compose up` from the repo root also works: the root `compose.yaml` includes
+`docker compose up --build` from the repo root uses the same stack: the root `compose.yaml` includes
 `deploy/compose.yaml`. `make up-obs` adds Jaeger, Prometheus and Grafana.
 
 Try the API (the worker logs `engine not implemented yet (TODO(blessing))` and stays idle,
@@ -81,10 +81,10 @@ so deliveries remain `queued` until the engine exists):
 
 ```sh
 KEY=hr_...   # from make seed
-curl -s -XPOST localhost:8080/v1/endpoints -H "Authorization: Bearer $KEY" \
+curl -s -XPOST localhost:8080/v1/endpoints -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"url":"http://fakereceiver:9090/hook"}'                 # returns whsec_... once
 curl -s -XPOST localhost:9090/admin/secret -d 'whsec_...'       # let the receiver verify
-curl -s -XPOST localhost:8080/v1/messages -H "Authorization: Bearer $KEY" \
+curl -s -XPOST localhost:8080/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -H 'Idempotency-Key: order-1' -d '{"event_type":"order.created","payload":{"id":1}}'
 curl -s localhost:9090/admin/stats
 ```
@@ -141,7 +141,7 @@ internal/testutil    Testcontainers harness: one container per package, one data
 api/openapi.yaml     API contract (a test keeps it in sync with routes.go)
 deploy/              Dockerfile, compose.yaml
 observability/       Prometheus config, 3 alerts, Grafana dashboard
-infra/terraform/     ECS Fargate + RDS + Secrets Manager + ALB (unvalidated)
+infra/terraform/     ECS Fargate + RDS + Secrets Manager + ALB (validated, never applied)
 docs/                architecture, runbook (stub), ADRs
 ```
 
@@ -160,3 +160,41 @@ Dependency rule: `cmd/relay` wires everything; `engine` and `httpapi` import `st
 ## Licence
 
 MIT © Blessing Adesina Philips. A personal open-source project.
+
+## Security and storage notes
+
+JSON writes require `Content-Type: application/json`, reject unknown fields and trailing
+documents, and cap bodies at 256 KiB. Idempotency keys are 1–255 printable ASCII
+characters without spaces. Payload object keys sort recursively before hashing with
+the event type. JSON number spellings remain significant: `1` and `1.0` differ.
+
+API keys are high-entropy random tokens, looked up by their SHA-256 hash in Postgres.
+There is no plaintext comparison in Go and no per-character secret comparison whose
+prefix could be learned through timing. Authentication errors share one response.
+The in-process limiter retains at most 10,000 tenant buckets, evicts fully replenished buckets inactive
+for ten minutes at capacity, and rejects new buckets while all retained ones are active.
+
+Dial filtering rejects metadata even in development, IPv4 documentation/reserved ranges,
+and IPv6 transition ranges including NAT64 and 6to4. These transition ranges are refused
+entirely, including public embedded IPv4. `RELAY_ALLOW_INSECURE_TARGETS` still combines
+plain HTTP and private/loopback access for the local demo; splitting it remains a design
+choice. Response snippets are limited to 1 KiB and signed header values are redacted.
+Another 4 KiB is drained at most, within the client timeout, and the body is closed.
+Snippets are untrusted receiver data and must never be logged. URL errors omit the URL.
+
+Foreign resource IDs return 404, including ownership checks on unfinished mutation
+routes. Worker claim, health, attempt and maintenance queries deliberately span tenants;
+API reads and replay mutations require a tenant. Tenant/endpoint/message deletion uses
+restrictive foreign keys, so deleting a tenant requires an explicit data-retention plan.
+Deleting a delivery cascades to its attempts. No additional indexes were added without
+measured query-plan evidence.
+
+Endpoint secrets use AES-256-GCM with fresh nonces. Ciphertexts are not yet bound to
+endpoint/tenant IDs with AAD; that requires coordinating secret creation and engine
+opening, and a versioned migration for existing ciphertexts.
+
+Retry/recover SQL still resets the attempt budget, while the corresponding API routes
+remain 501 for owned resources. Before implementing them, decide how to preserve attempt
+audit history and fencing across reset/release: `(delivery_id, attempt)` is currently
+unique and the attempt counter is also the fencing token. A separate monotonic claim
+version and retry generation may be needed. The engine stubs are unchanged.

@@ -17,7 +17,7 @@ func env(kv map[string]string) LookupFunc {
 var testKey = base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
 
 func TestLoadDefaults(t *testing.T) {
-	c, err := Load(env(map[string]string{"RELAY_DATABASE_URL": "postgres://u:p@h/db"}))
+	c, err := Load(env(map[string]string{"RELAY_DATABASE_URL": "postgres://u:p@h/db"})) //nolint:gosec // deliberately fake DSN for parser tests
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestLoadErrors(t *testing.T) {
 }
 
 func TestRedacted(t *testing.T) {
-	c, err := Load(env(map[string]string{"RELAY_DATABASE_URL": "postgres://relay:hunter2@db:5432/relay?sslmode=disable", "RELAY_SECRETS_KEY": testKey}))
+	c, err := Load(env(map[string]string{"RELAY_DATABASE_URL": "postgres://relay:hunter2@db:5432/relay?sslmode=disable", "RELAY_SECRETS_KEY": testKey})) //nolint:gosec // deliberately fake password proves redaction
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,5 +101,23 @@ func TestRedacted(t *testing.T) {
 	}
 	if got := RedactURL("host=db password=hunter2"); got != "<redacted>" {
 		t.Fatalf("keyword DSN not redacted: %s", got)
+	}
+}
+
+func TestRejectNonFiniteRateAndInvalidRoles(t *testing.T) {
+	for _, value := range []string{"NaN", "Inf", "-Inf"} {
+		if _, err := Load(env(map[string]string{"RELAY_DATABASE_URL": "postgres://db", "RELAY_RATE_LIMIT_RPS": value})); err == nil {
+			t.Errorf("accepted rate %s", value)
+		}
+	}
+	for _, role := range []string{"", "api,unknown", "worker,"} {
+		if err := (Config{Roles: role, SecretsKey: make([]byte, 32)}).ValidateServe(); err == nil {
+			t.Errorf("accepted roles %q", role)
+		}
+	}
+	for _, key := range []string{"RELAY_RETAIN_SUCCEEDED", "RELAY_RETAIN_DEAD", "RELAY_DISABLE_AFTER"} {
+		if _, err := Load(env(map[string]string{"RELAY_DATABASE_URL": "postgres://db", key: "-1s"})); err == nil {
+			t.Errorf("accepted negative %s", key)
+		}
 	}
 }

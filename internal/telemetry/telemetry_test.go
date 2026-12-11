@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"sort"
 	"strings"
 	"testing"
@@ -78,5 +79,37 @@ func TestQueueCollectorError(t *testing.T) {
 	reg.MustRegister(NewQueueCollector(func(context.Context) (QueueStats, error) { return QueueStats{}, errors.New("db down") }))
 	if _, err := reg.Gather(); err == nil || !strings.Contains(err.Error(), "db down") {
 		t.Fatalf("gather err = %v", err)
+	}
+}
+
+func TestDashboardDoesNotSumGlobalQueueDepth(t *testing.T) {
+	raw, err := os.ReadFile("../../observability/grafana/relay.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dashboard struct {
+		Panels []struct {
+			Title   string `json:"title"`
+			Targets []struct {
+				Expr string `json:"expr"`
+			} `json:"targets"`
+		} `json:"panels"`
+	}
+	if err := json.Unmarshal(raw, &dashboard); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, panel := range dashboard.Panels {
+		if panel.Title == "Queue depth" {
+			found = true
+			for _, target := range panel.Targets {
+				if !strings.HasPrefix(target.Expr, "max by (state)") {
+					t.Fatalf("each replica reads global DB depth; summing it overcounts: %s", target.Expr)
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatal("queue depth panel missing")
 	}
 }

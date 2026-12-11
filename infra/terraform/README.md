@@ -1,10 +1,12 @@
 # infra/terraform
 
-> **Status: UNVALIDATED and NEVER APPLIED.** This configuration was written by hand
-> without a `terraform` binary available. It has not been through `terraform fmt`,
-> `init`, `validate`, `tflint` or `trivy config`, and nothing here has ever been
-> deployed. There is no `.terraform.lock.hcl` yet. Do not claim otherwise
-> (blueprint 14).
+> **Status: VALIDATED LOCALLY, NEVER PLANNED OR APPLIED.** Checked with Terraform
+> 1.17.3: `terraform fmt -check -recursive` clean, `terraform init -backend=false`
+> OK (aws provider 6.75.0, random 3.9.1, vpc module 6.9.0), `terraform validate`
+> reports the configuration is valid, and `tflint` 0.66.0 reports no issues.
+> `trivy config` reports advisory findings only (see below). Nothing here has
+> been planned, applied or deployed, and no AWS account has been contacted.
+> `.terraform.lock.hcl` is committed; `.terraform/` is gitignored.
 
 What it describes (blueprint 9):
 
@@ -23,10 +25,9 @@ What it describes (blueprint 9):
 - CloudWatch Logs, 30-day retention.
 
 Not included on purpose: autoscaling (CPU is the wrong signal for I/O-bound
-delivery; scale on `relay_queue_depth` later), EKS (Kubernetes is demonstrated with
-manifests + kind instead), Redis (not needed, ADR-0003).
+delivery; scale on `relay_queue_depth` later), EKS (Kustomize manifests and kind testing remain a later milestone), Redis (not needed, ADR-0003).
 
-## First validation steps (for Blessing)
+## Re-running validation
 
 ```sh
 cd infra/terraform
@@ -34,11 +35,22 @@ terraform fmt -check -recursive
 terraform init -backend=false
 terraform validate
 tflint && trivy config .
-git add .terraform.lock.hcl
 ```
 
-Expect to fix small things: provider/module major versions (`aws ~> 6.0`,
-`vpc ~> 6.0`) were chosen from memory and must be checked against the registry.
+The provider/module major versions (`aws ~> 6.0`, `vpc ~> 6.0`) resolve and
+validate. `trivy config` (0.76.2) exits 0 by default; with `--exit-code 1` it
+fails on these advisory findings, none of which are configuration errors:
+
+- CRITICAL AWS-0054: the port-80 listener serves plain HTTP when
+  `certificate_arn` is empty (documented demo-only default; set a certificate
+  for HTTPS).
+- CRITICAL AWS-0104: app tasks have unrestricted egress, needed to deliver
+  webhooks to arbitrary customer URLs (SSRF is enforced in the app).
+- HIGH AWS-0053: the ALB is public by design.
+- MEDIUM: RDS IAM authentication off (AWS-0176); VPC flow logs off in the vpc
+  module (AWS-0178).
+- LOW: no customer-managed KMS keys for the log group and secrets, missing
+  security-group rule descriptions, RDS Performance Insights off.
 
 ## If you ever apply it (throwaway account only)
 

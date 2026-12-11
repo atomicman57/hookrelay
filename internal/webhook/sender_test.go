@@ -37,7 +37,7 @@ func TestSenderSignsAndSucceeds(t *testing.T) {
 
 	d := delivery(srv.URL, key)
 	res := NewSender(Options{AllowInsecureTargets: true}).Handle(t.Context(), d)
-	if res.Outcome != engine.Succeeded || res.StatusCode != 204 || res.Err != nil {
+	if res.Outcome != engine.Succeeded || res.StatusCode != http.StatusNoContent || res.Err != nil {
 		t.Fatalf("result = %+v", res)
 	}
 	if gotBody.Type != "order.created" || string(gotBody.Data) != `{"id":42}` || !gotBody.Timestamp.Equal(d.MessageAt) {
@@ -52,16 +52,16 @@ func TestSenderOutcomes(t *testing.T) {
 		want       engine.Outcome
 		retryAfter time.Duration
 	}{
-		{"500 retries", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(500) }, engine.Retry, 0},
+		{"500 retries", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) }, engine.Retry, 0},
 		{"429 honours Retry-After", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Retry-After", "7")
-			w.WriteHeader(429)
+			w.WriteHeader(http.StatusTooManyRequests)
 		}, engine.Retry, 7 * time.Second},
 		{"500 ignores Retry-After", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Retry-After", "7")
-			w.WriteHeader(500)
+			w.WriteHeader(http.StatusInternalServerError)
 		}, engine.Retry, 0},
-		{"410 is permanent", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(410) }, engine.Permanent, 0},
+		{"410 is permanent", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusGone) }, engine.Permanent, 0},
 		{"redirect not followed", func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusFound)
 		}, engine.Retry, 0},
@@ -98,7 +98,7 @@ func TestSenderTimeoutIsRetry(t *testing.T) {
 
 func TestSenderSnippetIsBounded(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(500)
+		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write(make([]byte, 10*SnippetLimit))
 	}))
 	defer srv.Close()

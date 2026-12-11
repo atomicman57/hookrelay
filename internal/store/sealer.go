@@ -40,7 +40,7 @@ func (s *Sealer) Seal(plaintext []byte) ([]byte, error) {
 // Open reverses Seal.
 func (s *Sealer) Open(sealed []byte) ([]byte, error) {
 	n := s.aead.NonceSize()
-	if len(sealed) < n {
+	if len(sealed) < n+s.aead.Overhead() {
 		return nil, errors.New("sealer: ciphertext too short")
 	}
 	return s.aead.Open(nil, sealed[:n], sealed[n:], nil)

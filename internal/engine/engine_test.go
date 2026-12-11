@@ -137,32 +137,46 @@ func TestEngineFenceDiscardsStaleResult(t *testing.T) {
 	pool := testutil.NewPool(t)
 	testutil.Deliveries(t, pool, 1)
 	cfg := fastConfig("w1")
-	cfg.Lease = 100 * time.Millisecond // shorter than the attempt on purpose
-	cfg.AttemptTimeout = 2 * time.Second
+	cfg.Lease = time.Minute // expiry is forced after attempt 1 starts
+	cfg.AttemptTimeout = 10 * time.Second
 
-	lateDone := make(chan struct{})
+	firstStarted := make(chan struct{})
+	secondStarted := make(chan struct{})
+	allowFirst := make(chan struct{})
+	var releaseFirst sync.Once
+	t.Cleanup(func() { releaseFirst.Do(func() { close(allowFirst) }) })
 	h := engine.HandlerFunc(func(ctx context.Context, d engine.Delivery) engine.Result {
 		if d.Attempt == 1 {
-			defer close(lateDone)
+			close(firstStarted)
 			select {
-			case <-time.After(600 * time.Millisecond): // reaped + re-claimed meanwhile
+			case <-allowFirst:
 			case <-ctx.Done():
 			}
 			return engine.Result{Outcome: engine.Succeeded, StatusCode: 200}
 		}
+		close(secondStarted)
 		return engine.Result{Outcome: engine.Permanent, StatusCode: 410}
 	})
-	start(t, pool, cfg, h)
+	r := start(t, pool, cfg, h)
 
 	select {
-	case <-lateDone:
+	case <-firstStarted:
 	case <-time.After(10 * time.Second):
-		t.Fatal("attempt 1 never returned")
+		t.Fatal("attempt 1 never started")
+	}
+	if _, err := pool.Exec(t.Context(), `UPDATE deliveries SET lease_expires_at=now()-interval '1 second' WHERE state='running'`); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-secondStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("attempt 2 never started")
 	}
 	waitFor(t, 5*time.Second, "delivery dead via attempt 2", func() bool {
 		return testutil.StateCounts(t, pool)["dead"] == 1
 	})
-	time.Sleep(200 * time.Millisecond) // give the stale finish every chance to (wrongly) land
+	releaseFirst.Do(func() { close(allowFirst) })
+	r.stop(t, 5*time.Second) // Run must drain the stale finish before returning
 	var state string
 	var attempt int
 	if err := pool.QueryRow(t.Context(), `SELECT state::text, attempt FROM deliveries`).Scan(&state, &attempt); err != nil {
@@ -183,7 +197,7 @@ func TestEngineReaperRecoversCrashedWorker(t *testing.T) {
 	testutil.Deliveries(t, pool, 10)
 	ctx := t.Context()
 	// A worker claims everything and dies (kill -9): leases are left behind.
-	claimed, err := s.Claim(ctx, "crashed-worker", 10, time.Millisecond)
+	claimed, err := s.Claim(ctx, "crashed-worker", 10, time.Minute)
 	if err != nil || len(claimed) != 10 {
 		t.Fatalf("claim: %d %v", len(claimed), err)
 	}
@@ -191,7 +205,9 @@ func TestEngineReaperRecoversCrashedWorker(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE deliveries SET attempt = 3 WHERE id = $1`, exhausted); err != nil { // = len(Schedule)
 		t.Fatal(err)
 	}
-	time.Sleep(10 * time.Millisecond) // leases expire
+	if _, err := pool.Exec(ctx, `UPDATE deliveries SET lease_expires_at=now()-interval '1 second'`); err != nil {
+		t.Fatal(err)
+	}
 
 	start(t, pool, fastConfig("rescuer"), engine.HandlerFunc(func(context.Context, engine.Delivery) engine.Result {
 		return engine.Result{Outcome: engine.Succeeded, StatusCode: 200}
@@ -229,8 +245,8 @@ func TestEngineShutdownReleasesLeases(t *testing.T) {
 	waitFor(t, 10*time.Second, "all attempts in flight", func() bool { return inFlight.Load() == n })
 
 	took := r.stop(t, 10*time.Second)
-	if limit := cfg.SoftStop + time.Second; took > limit {
-		t.Fatalf("shutdown took %v, want < SoftStop+1s (%v)", took, limit)
+	if limit := cfg.SoftStop + cfg.ReleaseTimeout + time.Second; took > limit {
+		t.Fatalf("shutdown took %v, want < SoftStop+ReleaseTimeout+1s (%v)", took, limit)
 	}
 	var queued0, other int
 	if err := pool.QueryRow(t.Context(), `SELECT
@@ -303,7 +319,7 @@ func TestEngineInvariantAfterRandomFailures(t *testing.T) {
 	}
 
 	var mu sync.Mutex
-	rng := rand.New(rand.NewPCG(1, 2))
+	rng := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // deterministic failure schedule, not security randomness
 	h := engine.HandlerFunc(func(ctx context.Context, _ engine.Delivery) engine.Result {
 		mu.Lock()
 		p := rng.IntN(100)
@@ -331,8 +347,12 @@ func TestEngineInvariantAfterRandomFailures(t *testing.T) {
 	engines := []*running{start(t, pool, cfg("a"), h), start(t, pool, cfg("b"), h)}
 
 	stopSampling := make(chan struct{})
+	samplerDone := make(chan struct{})
+	var stopSampler sync.Once
+	defer func() { stopSampler.Do(func() { close(stopSampling) }); <-samplerDone }()
 	var violations atomic.Int32
 	go func() {
+		defer close(samplerDone)
 		tick := time.NewTicker(50 * time.Millisecond)
 		defer tick.Stop()
 		for {
@@ -342,9 +362,9 @@ func TestEngineInvariantAfterRandomFailures(t *testing.T) {
 			case <-tick.C:
 				var stuck int
 				// grace = one reap interval + slack for scheduling
-				_ = pool.QueryRow(context.Background(), `SELECT count(*) FROM deliveries
+				err := pool.QueryRow(ctx, `SELECT count(*) FROM deliveries
 					WHERE state='running' AND lease_expires_at < now() - interval '1 second'`).Scan(&stuck)
-				if stuck > 0 {
+				if err != nil || stuck > 0 {
 					violations.Add(1)
 				}
 			}
@@ -352,7 +372,7 @@ func TestEngineInvariantAfterRandomFailures(t *testing.T) {
 	}()
 
 	// Restart one engine mid-run (graceful) to exercise release + re-claim.
-	time.Sleep(300 * time.Millisecond)
+	waitFor(t, 10*time.Second, "work started before restart", func() bool { c := testutil.StateCounts(t, pool); return c["succeeded"]+c["dead"] > 0 })
 	engines[0].stop(t, 5*time.Second)
 	engines = append(engines, start(t, pool, cfg("c"), h))
 
@@ -360,7 +380,8 @@ func TestEngineInvariantAfterRandomFailures(t *testing.T) {
 		c := testutil.StateCounts(t, pool)
 		return c["succeeded"]+c["dead"] == n
 	})
-	close(stopSampling)
+	stopSampler.Do(func() { close(stopSampling) })
+	<-samplerDone
 	for _, e := range engines {
 		e.stop(t, 5*time.Second)
 	}

@@ -1,7 +1,7 @@
 # HookRelay on AWS: ECS Fargate (api + worker services) + RDS Postgres +
 # Secrets Manager + ALB + CloudWatch Logs (blueprint 9).
 #
-# UNVALIDATED: written by hand, never run through `terraform validate` or applied.
+# Validated locally (terraform fmt, init -backend=false, validate, tflint); never planned or applied.
 
 locals {
   name = "hookrelay-${var.env}"
@@ -303,10 +303,12 @@ resource "aws_ecs_service" "api" {
     rollback = true
   }
 
-  depends_on = [aws_lb_listener.http]
+  depends_on = [aws_lb_listener.http, aws_lb_listener.https, aws_secretsmanager_secret_version.database_url, aws_secretsmanager_secret_version.secrets_key, aws_iam_role_policy.execution_secrets, aws_iam_role_policy_attachment.execution]
 }
 
 resource "aws_ecs_service" "worker" {
+  depends_on = [aws_secretsmanager_secret_version.database_url, aws_secretsmanager_secret_version.secrets_key, aws_iam_role_policy.execution_secrets, aws_iam_role_policy_attachment.execution]
+
   name            = "${local.name}-worker"
   cluster         = aws_ecs_cluster.this.id
   task_definition = aws_ecs_task_definition.relay["worker"].arn
