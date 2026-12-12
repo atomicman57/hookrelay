@@ -33,6 +33,11 @@ copies that version's section from this file into the GitHub Release notes.
   attestation, SPDX SBOM and a GitHub Release. Not yet exercised by a tag.
 - Weekly Dependabot updates for GitHub Actions, Go modules and Dockerfile base images.
 - `CHANGELOG.md`, `SECURITY.md` and `CONTRIBUTING.md`.
+- `make bench` and a load generator (`bench/loadgen`) that measures through the real
+  API and reads delivery times from Postgres. Measured results from one laptop are
+  committed under `bench/results/`. ADR-0005 records what they mean for the design.
+- README quickstart, development section, and "what I'd do next" / "what would change
+  my mind".
 
 ### Changed
 
