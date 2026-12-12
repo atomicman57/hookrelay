@@ -4,10 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-No version has been tagged yet. When a `v*` tag is pushed, the release workflow
-copies that version's section from this file into the GitHub Release notes.
+When a `v*` tag is pushed, the release workflow copies that version's section from
+this file into the GitHub Release notes.
 
 ## [Unreleased]
+
+## [0.1.0] - 2026-12-12
 
 ### Added
 
@@ -30,7 +32,7 @@ copies that version's section from this file into the GitHub Release notes.
 - Terraform for ECS Fargate, RDS, Secrets Manager and an ALB, checked in CI with
   `fmt`, `validate`, `tflint` and `trivy config`. It has never been planned or applied.
 - Tag-triggered release workflow: multi-arch image on GHCR, build provenance
-  attestation, SPDX SBOM and a GitHub Release. Not yet exercised by a tag.
+  attestation, SPDX SBOM and a GitHub Release.
 - Weekly Dependabot updates for GitHub Actions, Go modules and Dockerfile base images.
 - `CHANGELOG.md`, `SECURITY.md` and `CONTRIBUTING.md`.
 - `make bench` and a load generator (`bench/loadgen`) that measures through the real
@@ -46,4 +48,5 @@ copies that version's section from this file into the GitHub Release notes.
 - The OpenAPI contract test validates real requests and responses with kin-openapi,
   and the CI `openapi` job fails on any Spectral warning.
 
-[Unreleased]: https://github.com/atomicman57/hookrelay/commits/main
+[Unreleased]: https://github.com/atomicman57/hookrelay/compare/v0.1.0...main
+[0.1.0]: https://github.com/atomicman57/hookrelay/releases/tag/v0.1.0
