@@ -1,0 +1,31 @@
+# Voluntary disruptions (node drains, upgrades) take down one pod per role at a
+# time. Workers drain gracefully and leases cover anything they leave behind.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: relay-api
+  labels:
+    app.kubernetes.io/name: relay
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: hookrelay
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: relay
+      app.kubernetes.io/component: api
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: relay-worker
+  labels:
+    app.kubernetes.io/name: relay
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: hookrelay
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: relay
+      app.kubernetes.io/component: worker

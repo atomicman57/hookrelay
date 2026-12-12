@@ -26,7 +26,9 @@ What it describes (blueprint 9):
 - CloudWatch Logs, 30-day retention.
 
 Not included on purpose: autoscaling (CPU is the wrong signal for I/O-bound
-delivery; scale on `relay_queue_depth` later), EKS (Kustomize manifests and kind testing remain a later milestone), Redis (not needed, ADR-0003).
+delivery; scale on `relay_queue_depth` later), EKS (control-plane cost; the
+Kubernetes manifests in `deploy/k8s` are tested on kind instead), Redis (not
+needed, ADR-0003).
 
 ## Re-running validation
 

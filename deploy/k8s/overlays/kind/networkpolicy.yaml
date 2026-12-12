@@ -1,0 +1,66 @@
+# Allows for the in-cluster dev dependencies, on top of the base policies.
+# Postgres accepts connections only from relay pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-allow-relay-ingress
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: hookrelay
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: relay
+      ports:
+        - { protocol: TCP, port: 5432 }
+---
+# The base worker egress excludes private ranges; the in-cluster fakereceiver
+# needs an explicit worker egress allow and a matching ingress allow.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-worker-allow-fakereceiver-egress
+  labels:
+    app.kubernetes.io/name: relay
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: hookrelay
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: relay
+      app.kubernetes.io/component: worker
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: fakereceiver
+      ports:
+        - { protocol: TCP, port: 9090 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: fakereceiver-allow-worker-ingress
+  labels:
+    app.kubernetes.io/name: fakereceiver
+    app.kubernetes.io/part-of: hookrelay
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fakereceiver
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: worker
+              app.kubernetes.io/name: relay
+      ports:
+        - { protocol: TCP, port: 9090 }

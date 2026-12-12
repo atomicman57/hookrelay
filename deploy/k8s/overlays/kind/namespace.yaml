@@ -1,0 +1,11 @@
+# Pod Security Admission "restricted": the API server rejects any pod in this
+# namespace that runs as root, keeps capabilities or allows privilege
+# escalation. Every pod in this overlay, Postgres included, must comply.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hookrelay
+  labels:
+    app.kubernetes.io/part-of: hookrelay
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
