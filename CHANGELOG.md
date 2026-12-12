@@ -9,6 +9,64 @@ this file into the GitHub Release notes.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
+Fixes the three bottlenecks found by a live stress test of v0.1.0. Includes migration
+`0003`; run `relay migrate up` before rolling the workers.
+
+### Added
+
+- `RELAY_MAX_INFLIGHT_PER_ENDPOINT` (default `8`, `0` = unlimited): a cap on running
+  deliveries per endpoint across all workers. One slow receiver can no longer hold every
+  worker slot and stall healthy endpoints (head-of-line blocking). Expired leases that
+  the reaper has not requeued yet do not count. The cap is soft: under READ COMMITTED
+  each claim counts running rows from its own snapshot, so `W` claims running at the
+  same moment can put up to `cap × W` deliveries in flight for one endpoint.
+  Documented in the README, Compose, Kustomize and Terraform.
+- Migration `0003`: replaces `deliveries_claim_idx (run_at)` with
+  `deliveries_queued_idx (endpoint_id, run_at) WHERE state = 'queued'`, built and dropped
+  `CONCURRENTLY` so enqueue and claims keep running. Adds a partial
+  `deliveries_running_endpoint_idx (endpoint_id, lease_expires_at)` for running
+  counts; retains `deliveries_lease_idx` for reaping.
+
+### Changed
+
+- **Single-endpoint concurrency is bounded by default.** With the default cap, one
+  endpoint gets at most 8 in-flight deliveries (`8 × W` while `W` claims race), so a
+  single hot endpoint drains more slowly than in v0.1.0. Set
+  `RELAY_MAX_INFLIGHT_PER_ENDPOINT=0` for the unlimited v0.1.0 behaviour.
+- **Claims walk endpoints, not the whole queue.** `ClaimDeliveries` filters out disabled
+  endpoints, open circuits and endpoints at their cap first, then probes each remaining
+  endpoint's oldest due row and locks up to its headroom with `SKIP LOCKED`. A skipped
+  endpoint's backlog is never read: a claim behind a saturated endpoint with 100,000
+  queued rows reads about 100 index entries instead of about 100,000. This holds with the cap
+  off too, for open circuits and disabled endpoints. Endpoints are served oldest due row
+  first, each up to its headroom. Claim cost now grows with the number of enabled
+  endpoints, about 1 µs per idle endpoint. During a rolling upgrade, v0.1.0 workers
+  claim without their index, which is slower but correct.
+- The circuit breaker runs on the database clock (`now()` returned by `LockEndpoint`), the
+  same clock the claim compares `circuit_open_until` against. A worker clock behind
+  Postgres can no longer cause a failed probe to be ignored.
+
+### Fixed
+
+- **Hot-endpoint lock contention.** A success on an already-healthy endpoint no longer
+  locks or updates the `endpoints` row. A conditional `UPDATE` resets health only when
+  there is failure state to clear. Failure updates lock the row `FOR NO KEY UPDATE`
+  instead of `FOR UPDATE`, so they no longer conflict with the `FOR KEY SHARE` locks
+  that concurrent delivery inserts take through the foreign key. Delivery to one busy
+  endpoint no longer collapses while messages are being submitted to it.
+- **Dropped result writes and duplicate redeliveries.** The result write after the
+  HTTP attempt now has its own 10 s budget (`WriteTimeout`). It no longer depends on the
+  attempt or the worker's shutdown. Before, it had a 2 s budget tied to the attempt. A
+  delivery that succeeded is no longer discarded because that budget ran out or the
+  worker was stopping, which used to let the lease expire and send the message again.
+- **Circuit-breaker burst amplification.** Failures that land while the circuit is
+  already open are ignored. They come from attempts claimed before it opened. Before,
+  N in-flight attempts timing out together counted as N consecutive failures and
+  pushed the cooldown straight to the 1 h cap. Now such a burst trips the breaker once,
+  to the 1 min base cooldown.
+
 ## [0.1.0] - 2026-12-12
 
 ### Added
@@ -48,5 +106,6 @@ this file into the GitHub Release notes.
 - The OpenAPI contract test validates real requests and responses with kin-openapi,
   and the CI `openapi` job fails on any Spectral warning.
 
-[Unreleased]: https://github.com/atomicman57/hookrelay/compare/v0.1.0...main
+[Unreleased]: https://github.com/atomicman57/hookrelay/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/atomicman57/hookrelay/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/atomicman57/hookrelay/releases/tag/v0.1.0

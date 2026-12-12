@@ -1,0 +1,2 @@
+succeeded=192505 first_finish_to_last_finish_s=47.64 rate_msg_s=4040.9
+max_running=45 max_running_per_endpoint=22 backlog=192505

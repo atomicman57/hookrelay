@@ -22,6 +22,14 @@ SET consecutive_failures = sqlc.arg(consecutive_failures),
     first_failure_at = sqlc.narg(first_failure_at)
 WHERE id = sqlc.arg(id);
 
+-- name: ClearEndpointFailures :execrows
+-- Success path. A healthy endpoint (the common case) matches no row, so no row lock is
+-- taken and concurrent completions for a hot endpoint never serialize. A failure that
+-- commits concurrently is ordered after this success, the same result as a serial run.
+UPDATE endpoints
+SET consecutive_failures = 0, circuit_open_until = NULL, first_failure_at = NULL
+WHERE id = $1 AND (consecutive_failures <> 0 OR circuit_open_until IS NOT NULL OR first_failure_at IS NOT NULL);
+
 -- name: DisableEndpoint :exec
 UPDATE endpoints SET disabled_at = now() WHERE id = $1 AND disabled_at IS NULL;
 
@@ -43,7 +51,11 @@ SELECT * FROM messages WHERE tenant_id = $1 AND idempotency_key = $2;
 SELECT * FROM messages WHERE id = sqlc.arg(id) AND tenant_id = sqlc.arg(tenant_id);
 
 -- name: LockEndpoint :one
-SELECT * FROM endpoints WHERE id = $1 FOR UPDATE;
+-- FOR NO KEY UPDATE (not FOR UPDATE): health writes never change the key, so they must not
+-- conflict with the FOR KEY SHARE locks that delivery inserts take through the endpoint_id FK.
+-- db_now is the database clock the claim query compares circuit_open_until against, so the
+-- breaker transition uses the same clock and worker clock skew cannot misplace a probe.
+SELECT sqlc.embed(endpoints), now()::timestamptz AS db_now FROM endpoints WHERE id = $1 FOR NO KEY UPDATE;
 
 -- name: LockTenantEndpoint :one
 SELECT * FROM endpoints WHERE id = sqlc.arg(id) AND tenant_id = sqlc.arg(tenant_id) FOR UPDATE;

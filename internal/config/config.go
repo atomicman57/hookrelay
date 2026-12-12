@@ -19,6 +19,11 @@ import (
 // Entry i is the delay before attempt i+1, so len(schedule) is the attempt budget.
 const DefaultRetrySchedule = "0s,5s,5m,30m,2h,5h,10h,14h,20h,24h"
 
+// DefaultMaxInflightPerEndpoint keeps a wide drain at full speed (16 endpoints x 8
+// fills 8 workers x 16 slots) while a single slow endpoint holds at most half of one
+// default worker's pool instead of all of it.
+const DefaultMaxInflightPerEndpoint = 8
+
 // Config is the whole runtime configuration. Durations use Go syntax (e.g. 336h).
 type Config struct {
 	DatabaseURL string // RELAY_DATABASE_URL (required, redacted)
@@ -27,18 +32,22 @@ type Config struct {
 	WorkerID    string // RELAY_WORKER_ID (default host-pid)
 	LogLevel    string // RELAY_LOG_LEVEL: debug|info|warn|error
 
-	Concurrency    int           // RELAY_CONCURRENCY: max in-flight attempts per worker
-	PollInterval   time.Duration // RELAY_POLL_INTERVAL: claim poll floor, must be <= 1s
-	Notify         bool          // RELAY_NOTIFY: LISTEN/NOTIFY accelerator (on|off)
-	AttemptTimeout time.Duration // RELAY_ATTEMPT_TIMEOUT: hard HTTP deadline per attempt
-	SoftStop       time.Duration // RELAY_SOFT_STOP: drain window on SIGTERM
-	ReapEvery      time.Duration // RELAY_REAP_EVERY
-	CleanEvery     time.Duration // RELAY_CLEAN_EVERY
-	RetainSucceed  time.Duration // RELAY_RETAIN_SUCCEEDED
-	RetainDead     time.Duration // RELAY_RETAIN_DEAD
-	RetrySchedule  []time.Duration
-	RetryAfterCap  time.Duration // RELAY_RETRY_AFTER_CAP
-	DisableAfter   time.Duration // RELAY_DISABLE_AFTER: auto-disable endpoints failing this long
+	Concurrency int // RELAY_CONCURRENCY: max in-flight attempts per worker
+	// RELAY_MAX_INFLIGHT_PER_ENDPOINT: max running deliveries per endpoint across all
+	// workers, so one slow endpoint cannot occupy every worker slot. 0 = unlimited. Soft:
+	// W workers claiming at the same moment can reach MaxInflightPerEndpoint * W.
+	MaxInflightPerEndpoint int
+	PollInterval           time.Duration // RELAY_POLL_INTERVAL: claim poll floor, must be <= 1s
+	Notify                 bool          // RELAY_NOTIFY: LISTEN/NOTIFY accelerator (on|off)
+	AttemptTimeout         time.Duration // RELAY_ATTEMPT_TIMEOUT: hard HTTP deadline per attempt
+	SoftStop               time.Duration // RELAY_SOFT_STOP: drain window on SIGTERM
+	ReapEvery              time.Duration // RELAY_REAP_EVERY
+	CleanEvery             time.Duration // RELAY_CLEAN_EVERY
+	RetainSucceed          time.Duration // RELAY_RETAIN_SUCCEEDED
+	RetainDead             time.Duration // RELAY_RETAIN_DEAD
+	RetrySchedule          []time.Duration
+	RetryAfterCap          time.Duration // RELAY_RETRY_AFTER_CAP
+	DisableAfter           time.Duration // RELAY_DISABLE_AFTER: auto-disable endpoints failing this long
 
 	SecretsKey           []byte // RELAY_SECRETS_KEY: base64, 32 bytes (AES-256-GCM), redacted
 	AllowInsecureTargets bool   // RELAY_ALLOW_INSECURE_TARGETS: allow http:// and private IPs (local dev only)
@@ -73,28 +82,29 @@ func Load(lookup LookupFunc) (Config, error) {
 	host, _ := os.Hostname()
 	p := parser{get: get}
 	c := Config{
-		DatabaseURL:          get("RELAY_DATABASE_URL"),
-		HTTPAddr:             cmp.Or(get("RELAY_HTTP_ADDR"), ":8080"),
-		Roles:                cmp.Or(get("RELAY_ROLES"), "api,worker"),
-		WorkerID:             cmp.Or(get("RELAY_WORKER_ID"), fmt.Sprintf("%s-%d", cmp.Or(host, "relay"), os.Getpid())),
-		LogLevel:             cmp.Or(get("RELAY_LOG_LEVEL"), "info"),
-		Concurrency:          p.int("RELAY_CONCURRENCY", 16),
-		PollInterval:         p.dur("RELAY_POLL_INTERVAL", time.Second),
-		Notify:               p.onOff("RELAY_NOTIFY", true),
-		AttemptTimeout:       p.dur("RELAY_ATTEMPT_TIMEOUT", 15*time.Second),
-		SoftStop:             p.dur("RELAY_SOFT_STOP", 20*time.Second),
-		ReapEvery:            p.dur("RELAY_REAP_EVERY", 10*time.Second),
-		CleanEvery:           p.dur("RELAY_CLEAN_EVERY", time.Minute),
-		RetainSucceed:        p.dur("RELAY_RETAIN_SUCCEEDED", 24*time.Hour),
-		RetainDead:           p.dur("RELAY_RETAIN_DEAD", 14*24*time.Hour),
-		RetrySchedule:        p.schedule("RELAY_RETRY_SCHEDULE"),
-		RetryAfterCap:        p.dur("RELAY_RETRY_AFTER_CAP", time.Hour),
-		DisableAfter:         p.dur("RELAY_DISABLE_AFTER", 5*24*time.Hour),
-		SecretsKey:           p.key("RELAY_SECRETS_KEY"),
-		AllowInsecureTargets: p.onOff("RELAY_ALLOW_INSECURE_TARGETS", false),
-		RateLimitRPS:         p.float("RELAY_RATE_LIMIT_RPS", 50),
-		RateLimitBurst:       p.int("RELAY_RATE_LIMIT_BURST", 100),
-		OTLPEndpoint:         get("OTEL_EXPORTER_OTLP_ENDPOINT"),
+		DatabaseURL:            get("RELAY_DATABASE_URL"),
+		HTTPAddr:               cmp.Or(get("RELAY_HTTP_ADDR"), ":8080"),
+		Roles:                  cmp.Or(get("RELAY_ROLES"), "api,worker"),
+		WorkerID:               cmp.Or(get("RELAY_WORKER_ID"), fmt.Sprintf("%s-%d", cmp.Or(host, "relay"), os.Getpid())),
+		LogLevel:               cmp.Or(get("RELAY_LOG_LEVEL"), "info"),
+		Concurrency:            p.int("RELAY_CONCURRENCY", 16),
+		MaxInflightPerEndpoint: p.int("RELAY_MAX_INFLIGHT_PER_ENDPOINT", DefaultMaxInflightPerEndpoint),
+		PollInterval:           p.dur("RELAY_POLL_INTERVAL", time.Second),
+		Notify:                 p.onOff("RELAY_NOTIFY", true),
+		AttemptTimeout:         p.dur("RELAY_ATTEMPT_TIMEOUT", 15*time.Second),
+		SoftStop:               p.dur("RELAY_SOFT_STOP", 20*time.Second),
+		ReapEvery:              p.dur("RELAY_REAP_EVERY", 10*time.Second),
+		CleanEvery:             p.dur("RELAY_CLEAN_EVERY", time.Minute),
+		RetainSucceed:          p.dur("RELAY_RETAIN_SUCCEEDED", 24*time.Hour),
+		RetainDead:             p.dur("RELAY_RETAIN_DEAD", 14*24*time.Hour),
+		RetrySchedule:          p.schedule("RELAY_RETRY_SCHEDULE"),
+		RetryAfterCap:          p.dur("RELAY_RETRY_AFTER_CAP", time.Hour),
+		DisableAfter:           p.dur("RELAY_DISABLE_AFTER", 5*24*time.Hour),
+		SecretsKey:             p.key("RELAY_SECRETS_KEY"),
+		AllowInsecureTargets:   p.onOff("RELAY_ALLOW_INSECURE_TARGETS", false),
+		RateLimitRPS:           p.float("RELAY_RATE_LIMIT_RPS", 50),
+		RateLimitBurst:         p.int("RELAY_RATE_LIMIT_BURST", 100),
+		OTLPEndpoint:           get("OTEL_EXPORTER_OTLP_ENDPOINT"),
 	}
 	errs := p.errs
 	if c.DatabaseURL == "" {
@@ -102,6 +112,9 @@ func Load(lookup LookupFunc) (Config, error) {
 	}
 	if c.Concurrency < 1 {
 		errs = append(errs, errors.New("RELAY_CONCURRENCY must be >= 1"))
+	}
+	if c.MaxInflightPerEndpoint < 0 {
+		errs = append(errs, errors.New("RELAY_MAX_INFLIGHT_PER_ENDPOINT must be >= 0 (0 = unlimited)"))
 	}
 	if c.PollInterval <= 0 || c.PollInterval > time.Second {
 		errs = append(errs, errors.New("RELAY_POLL_INTERVAL must be in (0, 1s]: polling is the correctness floor"))
@@ -154,6 +167,7 @@ func (c Config) Redacted() []any {
 	return []any{
 		"database_url", RedactURL(c.DatabaseURL), "http_addr", c.HTTPAddr, "roles", c.Roles,
 		"worker_id", c.WorkerID, "log_level", c.LogLevel, "concurrency", c.Concurrency,
+		"max_inflight_per_endpoint", c.MaxInflightPerEndpoint,
 		"poll_interval", c.PollInterval.String(), "notify", c.Notify,
 		"attempt_timeout", c.AttemptTimeout.String(), "lease", c.Lease().String(),
 		"soft_stop", c.SoftStop.String(), "reap_every", c.ReapEvery.String(), "clean_every", c.CleanEvery.String(),

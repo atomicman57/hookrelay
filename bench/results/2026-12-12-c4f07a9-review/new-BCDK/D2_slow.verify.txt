@@ -1,0 +1,16 @@
+F circuit after slow phase: consecutive_failures=5 open_for_s=14
+F max circuit_failures_seen and attempts: attempts=13 retry=13
+0s: 10
+10s: 3
+D2 recovery_after_restore_s=16.13 max_running=3 max_running_per_endpoint=3
+F circuit after recovery: consecutive_failures=0 open_until=-
+18:30:03 F max running during run: 10; F max failures: 5; F max open_for_s: 60
+messages=37996 deliveries=37996 succeeded=37996 dead=0 queued=0 running=0 attempts=38009 msgs_without_success=0
+attempt_outcome retry=13
+attempt_outcome succeeded=37996
+   1 {"time":"","level":"ERROR","msg":"publish","err":"fan out: context canceled","trace_id":"ba59e8b113a25cccbaa4a72ca5b78b99","span_id":"855662a28c96cec2"}
+   1 {"time":"","level":"ERROR","msg":"publish","err":"context canceled","trace_id":"c53911331a8109a5a0a2aca6b2df3bc7","span_id":"1940cf5cff1358d8"}
+   1 {"time":"","level":"ERROR","msg":"publish","err":"context canceled","trace_id":"c4e7987960a0cd10c0ef10d65d837d60","span_id":"8a7f049df3368c89"}
+   1 {"time":"","level":"ERROR","msg":"publish","err":"context canceled","trace_id":"31c099595f20daa3ce5446185a83d9aa","span_id":"24a0306f503ac055"}
+receiver H: received=31997 unique_webhook_ids=31997 rejected_sig=0 success_ids=31997 success_total=31997 duplicate_successes=0
+receiver F: received=6012 unique_webhook_ids=5999 rejected_sig=0 success_ids=5999 success_total=5999 duplicate_successes=0

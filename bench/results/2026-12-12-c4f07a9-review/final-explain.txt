@@ -1,0 +1,73 @@
+BEGIN
+                                                                           QUERY PLAN
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Update on deliveries d (actual time=0.135..0.242 rows=16 loops=1)
+   Buffers: shared hit=339
+   CTE due
+     ->  Limit (actual time=0.075..0.085 rows=16 loops=1)
+           Buffers: shared hit=52
+           ->  Nested Loop (actual time=0.074..0.084 rows=16 loops=1)
+                 Buffers: shared hit=52
+                 ->  Sort (actual time=0.061..0.062 rows=2 loops=1)
+                       Sort Key: ($1), e.id
+                       Sort Method: quicksort  Memory: 25kB
+                       Buffers: shared hit=26
+                       ->  Nested Loop (actual time=0.046..0.055 rows=8 loops=1)
+                             Buffers: shared hit=20
+                             ->  Hash Left Join (actual time=0.021..0.023 rows=8 loops=1)
+                                   Hash Cond: (e.id = r.endpoint_id)
+                                   Filter: (COALESCE(r.n, 0) < 8)
+                                   Rows Removed by Filter: 1
+                                   Buffers: shared hit=3
+                                   ->  Seq Scan on endpoints e (actual time=0.003..0.004 rows=9 loops=1)
+                                         Filter: ((disabled_at IS NULL) AND ((circuit_open_until IS NULL) OR (circuit_open_until <= now())))
+                                         Buffers: shared hit=1
+                                   ->  Hash (actual time=0.013..0.013 rows=1 loops=1)
+                                         Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                         Buffers: shared hit=2
+                                         ->  Subquery Scan on r (actual time=0.011..0.012 rows=1 loops=1)
+                                               Buffers: shared hit=2
+                                               ->  GroupAggregate (actual time=0.011..0.011 rows=1 loops=1)
+                                                     Group Key: r_1.endpoint_id
+                                                     Buffers: shared hit=2
+                                                     ->  Sort (actual time=0.007..0.007 rows=8 loops=1)
+                                                           Sort Key: r_1.endpoint_id
+                                                           Sort Method: quicksort  Memory: 25kB
+                                                           Buffers: shared hit=2
+                                                           ->  Index Scan using deliveries_lease_idx on deliveries r_1 (actual time=0.003..0.004 rows=8 loops=1)
+                                                                 Index Cond: (lease_expires_at > now())
+                                                                 Buffers: shared hit=2
+                             ->  Result (actual time=0.004..0.004 rows=1 loops=8)
+                                   One-Time Filter: ($1 IS NOT NULL)
+                                   Buffers: shared hit=17
+                                   InitPlan 1 (returns $1)
+                                     ->  Limit (actual time=0.003..0.003 rows=1 loops=8)
+                                           Buffers: shared hit=17
+                                           ->  Index Only Scan using deliveries_queued_idx on deliveries q (actual time=0.003..0.003 rows=1 loops=8)
+                                                 Index Cond: ((endpoint_id = e.id) AND (run_at IS NOT NULL) AND (run_at <= now()))
+                                                 Heap Fetches: 0
+                                                 Buffers: shared hit=17
+                 ->  Subquery Scan on c (actual time=0.007..0.011 rows=8 loops=2)
+                       Buffers: shared hit=26
+                       ->  Limit (actual time=0.007..0.010 rows=8 loops=2)
+                             Buffers: shared hit=26
+                             ->  LockRows (actual time=0.007..0.010 rows=8 loops=2)
+                                   Buffers: shared hit=26
+                                   ->  Index Scan using deliveries_queued_idx on deliveries d_1 (actual time=0.002..0.004 rows=8 loops=2)
+                                         Index Cond: ((endpoint_id = e.id) AND (run_at <= now()))
+                                         Filter: ((state = 'queued'::delivery_state) AND ((attempt - budget_base) < 100))
+                                         Buffers: shared hit=7
+   ->  Nested Loop (actual time=0.090..0.150 rows=16 loops=1)
+         Buffers: shared hit=116
+         ->  CTE Scan on due (actual time=0.081..0.093 rows=16 loops=1)
+               Buffers: shared hit=52
+         ->  Index Scan using deliveries_pkey on deliveries d (actual time=0.003..0.003 rows=1 loops=16)
+               Index Cond: (id = due.id)
+               Buffers: shared hit=64
+ Planning:
+   Buffers: shared hit=271
+ Planning Time: 0.513 ms
+ Execution Time: 0.315 ms
+(67 rows)
+
+ROLLBACK

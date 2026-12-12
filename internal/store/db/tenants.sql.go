@@ -46,6 +46,23 @@ func (q *Queries) ArchiveEndpointSecret(ctx context.Context, id uuid.UUID) error
 	return err
 }
 
+const clearEndpointFailures = `-- name: ClearEndpointFailures :execrows
+UPDATE endpoints
+SET consecutive_failures = 0, circuit_open_until = NULL, first_failure_at = NULL
+WHERE id = $1 AND (consecutive_failures <> 0 OR circuit_open_until IS NOT NULL OR first_failure_at IS NOT NULL)
+`
+
+// Success path. A healthy endpoint (the common case) matches no row, so no row lock is
+// taken and concurrent completions for a hot endpoint never serialize. A failure that
+// commits concurrently is ordered after this success, the same result as a serial run.
+func (q *Queries) ClearEndpointFailures(ctx context.Context, id uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, clearEndpointFailures, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const countOpenCircuits = `-- name: CountOpenCircuits :one
 SELECT count(*)::bigint FROM endpoints WHERE circuit_open_until > now() AND disabled_at IS NULL
 `
@@ -288,23 +305,33 @@ func (q *Queries) InsertMessage(ctx context.Context, arg InsertMessageParams) (M
 }
 
 const lockEndpoint = `-- name: LockEndpoint :one
-SELECT id, tenant_id, url, event_types, secrets, disabled_at, consecutive_failures, circuit_open_until, first_failure_at, created_at FROM endpoints WHERE id = $1 FOR UPDATE
+SELECT endpoints.id, endpoints.tenant_id, endpoints.url, endpoints.event_types, endpoints.secrets, endpoints.disabled_at, endpoints.consecutive_failures, endpoints.circuit_open_until, endpoints.first_failure_at, endpoints.created_at, now()::timestamptz AS db_now FROM endpoints WHERE id = $1 FOR NO KEY UPDATE
 `
 
-func (q *Queries) LockEndpoint(ctx context.Context, id uuid.UUID) (Endpoint, error) {
+type LockEndpointRow struct {
+	Endpoint Endpoint
+	DbNow    time.Time
+}
+
+// FOR NO KEY UPDATE (not FOR UPDATE): health writes never change the key, so they must not
+// conflict with the FOR KEY SHARE locks that delivery inserts take through the endpoint_id FK.
+// db_now is the database clock the claim query compares circuit_open_until against, so the
+// breaker transition uses the same clock and worker clock skew cannot misplace a probe.
+func (q *Queries) LockEndpoint(ctx context.Context, id uuid.UUID) (LockEndpointRow, error) {
 	row := q.db.QueryRow(ctx, lockEndpoint, id)
-	var i Endpoint
+	var i LockEndpointRow
 	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.Url,
-		&i.EventTypes,
-		&i.Secrets,
-		&i.DisabledAt,
-		&i.ConsecutiveFailures,
-		&i.CircuitOpenUntil,
-		&i.FirstFailureAt,
-		&i.CreatedAt,
+		&i.Endpoint.ID,
+		&i.Endpoint.TenantID,
+		&i.Endpoint.Url,
+		&i.Endpoint.EventTypes,
+		&i.Endpoint.Secrets,
+		&i.Endpoint.DisabledAt,
+		&i.Endpoint.ConsecutiveFailures,
+		&i.Endpoint.CircuitOpenUntil,
+		&i.Endpoint.FirstFailureAt,
+		&i.Endpoint.CreatedAt,
+		&i.DbNow,
 	)
 	return i, err
 }

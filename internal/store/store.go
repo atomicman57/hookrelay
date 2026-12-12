@@ -62,12 +62,17 @@ func (s *Store) Tx(ctx context.Context, fn func(q *db.Queries) error) error {
 
 // Claim runs ClaimDeliveries: marks up to batch due deliveries running for workerID,
 // increments attempt (the fencing token) and sets lease_expires_at = now() + lease.
-func (s *Store) Claim(ctx context.Context, workerID string, batch int, lease time.Duration, maxAttempts int) ([]db.Delivery, error) {
+// Endpoints are served oldest-due-row first. maxInflight > 0 caps running deliveries
+// per endpoint across all workers; 0 means unlimited. The cap is read from each
+// claim's own snapshot (READ COMMITTED), so W concurrent claims can together put up
+// to maxInflight * W deliveries in flight for one endpoint.
+func (s *Store) Claim(ctx context.Context, workerID string, batch int, lease time.Duration, maxAttempts, maxInflight int) ([]db.Delivery, error) {
 	return s.Q.ClaimDeliveries(ctx, db.ClaimDeliveriesParams{
 		WorkerID:    workerID,
 		MaxAttempts: int32(max(1, min(maxAttempts, 1<<20))),
 		Lease:       pgtype.Interval{Microseconds: lease.Microseconds(), Valid: true},
-		Batch:       int32(max(0, min(batch, 1<<20))), //nolint:gosec // bounded above
+		MaxInflight: int32(max(0, min(maxInflight, 1<<20))), //nolint:gosec // bounded
+		Batch:       int32(max(0, min(batch, 1<<20))),       //nolint:gosec // bounded
 	})
 }
 

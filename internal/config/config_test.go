@@ -21,7 +21,7 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.HTTPAddr != ":8080" || c.Concurrency != 16 || c.PollInterval != time.Second || !c.Notify {
+	if c.HTTPAddr != ":8080" || c.Concurrency != 16 || c.MaxInflightPerEndpoint != 8 || c.PollInterval != time.Second || !c.Notify {
 		t.Fatalf("unexpected defaults: %+v", c)
 	}
 	if c.Lease() != 30*time.Second {
@@ -41,14 +41,14 @@ func TestLoadDefaults(t *testing.T) {
 
 func TestLoadOverrides(t *testing.T) {
 	c, err := Load(env(map[string]string{
-		"RELAY_DATABASE_URL": "postgres://x", "RELAY_ROLES": "worker", "RELAY_CONCURRENCY": "4",
+		"RELAY_DATABASE_URL": "postgres://x", "RELAY_ROLES": "worker", "RELAY_CONCURRENCY": "4", "RELAY_MAX_INFLIGHT_PER_ENDPOINT": "0",
 		"RELAY_POLL_INTERVAL": "250ms", "RELAY_NOTIFY": "off", "RELAY_RETRY_SCHEDULE": "0s, 1s,2s",
 		"RELAY_SECRETS_KEY": testKey, "RELAY_ALLOW_INSECURE_TARGETS": "true",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.HasRole("api") || !c.HasRole("worker") || c.Concurrency != 4 || c.Notify || !c.AllowInsecureTargets {
+	if c.HasRole("api") || !c.HasRole("worker") || c.Concurrency != 4 || c.MaxInflightPerEndpoint != 0 || c.Notify || !c.AllowInsecureTargets {
 		t.Fatalf("overrides not applied: %+v", c)
 	}
 	if len(c.RetrySchedule) != 3 || c.RetrySchedule[2] != 2*time.Second {
@@ -73,6 +73,8 @@ func TestLoadErrors(t *testing.T) {
 		{"short key", map[string]string{"RELAY_SECRETS_KEY": base64.StdEncoding.EncodeToString([]byte("short"))}, "want 32"},
 		{"bad schedule", map[string]string{"RELAY_RETRY_SCHEDULE": "0s,-1s"}, "RELAY_RETRY_SCHEDULE"},
 		{"zero concurrency", map[string]string{"RELAY_CONCURRENCY": "0"}, "RELAY_CONCURRENCY"},
+		{"negative inflight cap", map[string]string{"RELAY_MAX_INFLIGHT_PER_ENDPOINT": "-1"}, "RELAY_MAX_INFLIGHT_PER_ENDPOINT"},
+		{"bad inflight cap", map[string]string{"RELAY_MAX_INFLIGHT_PER_ENDPOINT": "many"}, "RELAY_MAX_INFLIGHT_PER_ENDPOINT"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

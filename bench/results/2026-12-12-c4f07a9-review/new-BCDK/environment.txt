@@ -1,0 +1,17 @@
+date: Sat Dec 12 18:24:48 WAT 2026
+repo_commit: c4f07a9 (source tree /tmp/hookrelay-stress-v020-r2/src-c4f07a9)
+host: MacBook-Pro-3.local Darwin 24.6.0 arm64 macOS 15.6.1
+cpu: Apple M3 Max 16 logical / 12 P-cores
+ram_bytes: 51539607552
+go: go version go1.27.1 darwin/arm64
+load_avg_at_start: load averages: 6.92 7.20 10.68
+c4f07a9
+postgres: PostgreSQL 16.13 (Homebrew) on aarch64-apple-darwin24.6.0, compiled by Apple clang version 17.0.0 (clang-1700.6.3.2), 64-bit
+pg_shared_buffers: 128MB
+pg_max_connections: 300
+pg_synchronous_commit: on
+pg_fsync: on
+pg_wal_level: replica
+pg_deadlock_timeout: 1s
+pg_lock_timeout: 0
+relay: RELAY_LOG_LEVEL=warn, rate limit 1e6 (except A3), notify on, receiver+loadgen+postgres on same host

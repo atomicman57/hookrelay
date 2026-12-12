@@ -1,0 +1,12 @@
+messages=311109 deliveries=311109 succeeded=311109 dead=0 queued=0 running=0 attempts=311109 msgs_without_success=0
+attempt_outcome succeeded=311109
+ 176 	INSERT INTO delivery_attempts (delivery_id, attempt, started_at, duration_ms, status_code, error, response_snippet, outcome, trace_id)
+   1 ERROR:  canceling statement due to user request
+   1 {"time":"","level":"ERROR","msg":"publish","err":"insert message: context canceled","trace_id":"321c0a130a14d65a51ce7ac71cb4ffc9","span_id":"c85b82de09ed2b41"}
+   1 {"time":"","level":"ERROR","msg":"publish","err":"fan out: context canceled","trace_id":"f5a448abd2ebb4b7ea15d926af5203b2","span_id":"7ac4955b43588d0d"}
+   1 {"time":"","level":"ERROR","msg":"publish","err":"fan out: context canceled","trace_id":"eaadc6542d504807457218d0ff517aca","span_id":"63b1c75676ae6da6"}
+   1 {"time":"","level":"ERROR","msg":"publish","err":"fan out: context canceled","trace_id":"c95c7d68cee9d2c68757b16e8168dcc0","span_id":"0118d7742088d5b0"}
+   1 {"time":"","level":"ERROR","msg":"publish","err":"fan out: context canceled","trace_id":"a3e2a87a8cac981bcb91e2b46c85b0bd","span_id":"2135c19c3ccf1f45"}
+   1 {"time":"","level":"ERROR","msg":"publish","err":"fan out: context canceled","trace_id":"5bcc40863e8d8cc0237ff3fb401ca815","span_id":"715f7f456c902618"}
+receiver: received=311109 unique_webhook_ids=311109 rejected_sig=0 success_ids=311109 success_total=311109 duplicate_successes=0
+pg_canceled_statements=1 attempt_write_failed=0

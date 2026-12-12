@@ -121,6 +121,16 @@ make bench      # benchmarks against a local Postgres; see bench/results/README.
 Database tests can also run against an existing server: `HOOKRELAY_TEST_DSN=postgres://... make test`
 (the role needs `CREATEDB`; each test gets its own database).
 
+Configuration is environment variables only (`internal/config`; defaults in
+[`deploy/compose.yaml`](deploy/compose.yaml)). The worker tuning knobs most deployments touch:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RELAY_CONCURRENCY` | `16` | in-flight attempts per worker process |
+| `RELAY_MAX_INFLIGHT_PER_ENDPOINT` | `8` | running deliveries per endpoint across all workers, so one slow receiver cannot hold every slot; `0` = unlimited. Soft: `W` workers claiming at the same moment can reach `8 × W` |
+| `RELAY_ATTEMPT_TIMEOUT` | `15s` | hard HTTP deadline per attempt; the lease is twice this |
+| `RELAY_POLL_INTERVAL` | `1s` | claim poll floor (at most 1s); `RELAY_NOTIFY=on` wakes workers sooner |
+
 ## Benchmarks
 
 `make bench` runs the scenarios in [`scripts/bench.sh`](scripts/bench.sh). It uses compiled
@@ -151,11 +161,22 @@ times slower than the others, and reruns did not reproduce them. Both caveats ar
 in [`bench/results/README.md`](bench/results/README.md), and the design consequences are in
 [ADR-0005](docs/adr/0005-benchmark-results-and-limits.md).
 
+The [v0.2.0 review stress run](bench/results/2026-12-12-c4f07a9-review/README.md)
+measured `c4f07a9` with the default cap 8. Behind a 100k capped backlog, healthy
+traffic improved from 237/s at p99 123.6 s to 1,000/s at p99 84.8 ms. At a
+sustained 2,500/s, the first run improved p95/p99 from 435.2/567.2 ms to
+55.7/289.7 ms; v0.1.0 was 17.6/46.4 ms. A later cap-8 repeat reached p99
+1,898.9 ms as host load rose, so stable near-capacity latency remains unproven.
+These measurements predate the follow-up running endpoint index. Under READ
+COMMITTED the bound is `cap * concurrent claimers` live, unexpired deliveries
+per endpoint.
+
 ## What I'd do next
 
 - **Fair claiming across tenants.** One busy tenant can delay others today (FIFO on `run_at`).
-- **Take circuit health off the hot path for a single busy endpoint.** For example, write
-  only when the outcome changes. That removes the per-endpoint lock queue the benchmark found.
+- **A ready-endpoint set for very many endpoints.** Each claim probes every enabled
+  endpoint once (about 1 µs per idle endpoint, 2 ms at 2,000). Keeping a small table of
+  endpoints with due work would bound that by active endpoints (ADR-0005, v0.2.0 update).
 - **A long soak benchmark.** Hours of steady load to measure bloat and autovacuum, then
   decide `fillfactor` and partitioning from data. Today `fillfactor = 70` on `deliveries`
   buys no HOT updates (ADR-0005).
