@@ -36,6 +36,9 @@ settings are configured, but no load/vacuum benchmark has established their ceil
 NOTIFY is best effort; disconnects only remove an accelerator. A noisy tenant can
 still delay others. No on/off throughput comparison has been measured.
 
+Update: ADR-0005 records the first measurements, including NOTIFY on/off latency,
+the drain ceiling and the per-endpoint lock contention.
+
 ## What would change my mind
 
 Measured Postgres write amplification, lock contention or queue latency could justify
