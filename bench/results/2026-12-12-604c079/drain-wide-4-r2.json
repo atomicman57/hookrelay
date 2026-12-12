@@ -1,0 +1,61 @@
+{
+  "scenario": "drain-wide",
+  "meta": {
+    "endpoints": "16",
+    "repeat": "2",
+    "worker_concurrency": "16",
+    "workers": "4"
+  },
+  "started": "2026-12-12T11:09:32.083883+01:00",
+  "finished": "2026-12-12T11:10:07.157902+01:00",
+  "drain": {
+    "warmup_seconds": 5,
+    "window_seconds": 30.028704458,
+    "backlog_at_window_start": 162250,
+    "backlog_at_window_end": 0,
+    "succeeded_in_window": 162250,
+    "succeeded_per_second": 5403.163504004406,
+    "backlog_drained_in_window": true
+  },
+  "tables": [
+    {
+      "table": "deliveries",
+      "n_live_tup": 202347,
+      "n_dead_tup": 378190,
+      "autovacuum_count": 0,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 378189,
+      "total_relation_size_bytes": 81305600
+    },
+    {
+      "table": "delivery_attempts",
+      "n_live_tup": 188758,
+      "n_dead_tup": 0,
+      "autovacuum_count": 0,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 0,
+      "total_relation_size_bytes": 40419328
+    },
+    {
+      "table": "endpoints",
+      "n_live_tup": 16,
+      "n_dead_tup": 423,
+      "autovacuum_count": 0,
+      "n_tup_hot_upd": 188730,
+      "n_tup_upd": 188758,
+      "total_relation_size_bytes": 385024
+    },
+    {
+      "table": "messages",
+      "n_live_tup": 202629,
+      "n_dead_tup": 1,
+      "autovacuum_count": 0,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 0,
+      "total_relation_size_bytes": 104660992
+    }
+  ],
+  "warnings": [
+    "backlog ran out inside the window: the rate is a lower bound"
+  ]
+}

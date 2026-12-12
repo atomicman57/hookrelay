@@ -11,7 +11,7 @@ KIND_IMAGE   := hookrelay:kind
 KIND_KUBECTL  = kubectl --context kind-$(KIND_CLUSTER)
 K8S_RENDER   := bin/k8s
 
-.PHONY: help up up-obs down logs ps test test-unit lint fmt vet generate generate-check build docker tidy tidy-check migrate seed e2e chaos check k8s-validate kind-deploy kind-smoke kind-test
+.PHONY: help up up-obs down logs ps test test-unit lint fmt vet generate generate-check build docker tidy tidy-check migrate seed e2e chaos bench check k8s-validate kind-deploy kind-smoke kind-test
 
 help: ## list targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-15s %s\n",$$1,$$2}'
@@ -77,6 +77,9 @@ e2e: ## isolated compose stack: signatures, retries, replay, circuit and shutdow
 
 chaos: ## isolated compose stack: kill -9 worker and verify lease recovery
 	./scripts/integration.sh chaos
+
+bench: ## scripts/bench.sh: real load against local Postgres (initdb/pg_ctl), raw results in bench/results/
+	./scripts/bench.sh
 
 check: vet lint tidy-check generate-check test ## everything CI's lint+test jobs run
 

@@ -56,45 +56,119 @@ enough to read in an afternoon. **If you need this in production tomorrow, use R
 | Terraform (ECS Fargate, RDS, Secrets Manager, ALB) | Checked in CI (`fmt`, `init -backend=false`, `validate`, `tflint` with the AWS ruleset, `trivy config`); **never planned or applied** | `infra/terraform` |
 | Kubernetes (Kustomize base + kind overlay) | Deployed to a throwaway kind cluster in CI on every PR: delivery smoke test and worker pod-kill with lease recovery, restricted Pod Security, NetworkPolicy. Never run on a real cluster | `deploy/k8s`, `scripts/kind-smoke.sh` |
 | Release workflow (tag `v*`) | Added: linux/amd64 + linux/arm64 image on GHCR, build provenance attestation, SPDX SBOM, GitHub Release with changelog notes. **Not yet run by a tag** | `.github/workflows/release.yml` |
-| Benchmarks | Later milestone (blueprint step 10) | – |
+| Benchmarks (`make bench`) | Load generator + scenario runner; measured on one laptop against a real Postgres, raw results committed. See [Benchmarks](#benchmarks) | `bench/`, `scripts/bench.sh`, `bench/results/` |
 
-There are no benchmark numbers in this repository yet, and nothing has been deployed
-beyond the throwaway kind cluster in CI.
+What has **not** happened: `terraform plan` and `terraform apply` have never been run, so
+no AWS resources exist. The release workflow has never been triggered by a tag, so no image
+is published on GHCR and there is no GitHub Release. Nothing has been deployed beyond the
+throwaway kind cluster in CI.
 
-## Quickstart
+## Quickstart: the five-minute demo
 
-Requirements: Go 1.27.5 or newer, golangci-lint 2.16.0, Docker (for the compose stack and the database tests).
-`sqlc` and `goose` are pinned in `go.mod` as tools, so there is nothing else to install.
+Requirements: Docker with Compose, `make`, `curl` and `jq`. Ports 5432, 8080 and 9090 on
+127.0.0.1 must be free (override with `RELAY_POSTGRES_PORT`, `RELAY_API_PORT`, `RELAY_RECEIVER_PORT`).
 
 ```sh
-make test       # go test -race -shuffle=on ./... (DB tests use Testcontainers; they skip if Docker is off)
-make lint       # golangci-lint + gofmt -s
-make generate   # go tool sqlc generate (generated code is committed)
-make up         # build the image; start postgres, migrate, relay, 2 workers, fakereceiver
-make seed       # create a demo tenant; prints its API key once
-make down
+git clone https://github.com/atomicman57/hookrelay && cd hookrelay
+make up        # builds the image; starts Postgres, migrate, relay (api+worker), 2 workers, fakereceiver
+make seed      # creates a demo tenant and prints its API key once
+KEY=hr_...     # paste the key from make seed
+
+# 1. Register the fake receiver as an endpoint; the signing secret is returned once.
+SECRET=$(curl -s -XPOST localhost:8080/v1/endpoints -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' -d '{"url":"http://fakereceiver:9090/hook"}' | jq -r .secret)
+curl -s -XPOST localhost:9090/admin/secret -d "$SECRET"        # the receiver now verifies signatures
+
+# 2. Publish a message and see it delivered with a verified signature.
+MSG=$(curl -s -XPOST localhost:8080/v1/messages -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: order-1' -d '{"event_type":"order.created","payload":{"id":1}}' | jq -r .id)
+sleep 1; curl -s localhost:8080/v1/messages/$MSG -H "Authorization: Bearer $KEY" | jq '.deliveries[] | {state, attempt}'
+curl -s localhost:9090/admin/stats | jq '{received, rejected_signatures, unique_webhook_ids}'
+# -> {"state":"succeeded","attempt":1} and {"received":1,"rejected_signatures":0,"unique_webhook_ids":1}
+
+# 3. Make the receiver fail, publish, then let the 5 s retry succeed.
+curl -s -XPOST localhost:9090/admin/mode -d '{"mode":"500"}'
+MSG=$(curl -s -XPOST localhost:8080/v1/messages -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: order-2' -d '{"event_type":"order.created","payload":{"id":2}}' | jq -r .id)
+curl -s -XPOST localhost:9090/admin/mode -d '{"mode":"ok"}'     # within ~4 s of publishing
+sleep 7; curl -s localhost:8080/v1/messages/$MSG -H "Authorization: Bearer $KEY" | jq '.deliveries[] | {state, attempt}'
+# -> {"state":"succeeded","attempt":2}
+
+make down      # stops the stack and deletes its volume
 ```
 
 `docker compose up --build` from the repo root uses the same stack: the root `compose.yaml` includes
-`deploy/compose.yaml`. `make up-obs` adds Jaeger, Prometheus and Grafana.
+`deploy/compose.yaml`. `make up-obs` adds Jaeger (traces of each attempt), Prometheus and Grafana.
+`make e2e` and `make chaos` run the longer scenarios (circuit breaker, dead-letter replay, `kill -9`).
 
 Kubernetes: `make kind-test` deploys the Kustomize manifests to a temporary kind cluster and runs
 the smoke test (needs kind, kubectl, curl and jq). See [deploy/k8s](deploy/k8s/README.md).
 
-Try the API and inspect the receiver's signature-verified delivery counts:
+## Development
+
+Requirements: Go 1.27.5 or newer, golangci-lint 2.16.0, Docker (for the database tests).
+`sqlc` and `goose` are pinned in `go.mod` as tools, so there is nothing else to install.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the checks CI runs.
 
 ```sh
-KEY=hr_...   # from make seed
-curl -s -XPOST localhost:8080/v1/endpoints -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
-  -d '{"url":"http://fakereceiver:9090/hook"}'                 # returns whsec_... once
-curl -s -XPOST localhost:9090/admin/secret -d 'whsec_...'       # let the receiver verify
-curl -s -XPOST localhost:8080/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
-  -H 'Idempotency-Key: order-1' -d '{"event_type":"order.created","payload":{"id":1}}'
-curl -s localhost:9090/admin/stats
+make check      # vet, lint, tidy and sqlc diffs, go test -race -shuffle=on ./...
+make test       # tests only (DB tests use Testcontainers; they skip if Docker is off)
+make generate   # go tool sqlc generate (generated code is committed)
+make bench      # benchmarks against a local Postgres; see bench/results/README.md
 ```
 
 Database tests can also run against an existing server: `HOOKRELAY_TEST_DSN=postgres://... make test`
 (the role needs `CREATEDB`; each test gets its own database).
+
+## Benchmarks
+
+`make bench` runs the scenarios in [`scripts/bench.sh`](scripts/bench.sh). It uses compiled
+binaries, a dedicated local Postgres, and the [load generator](bench/loadgen), which
+measures through the real API and reads delivery times from Postgres. Every scenario starts
+from a fresh database. Raw JSON, the generated summary and the environment are committed
+under [`bench/results/`](bench/results/README.md).
+
+Headline numbers from [the current run](bench/results/2026-12-12-22bc1ec/summary.md). It ran
+on one Apple M3 Max laptop with PostgreSQL 16.13 at default memory settings, everything on
+the same machine and 16 delivery slots per worker:
+
+| Measurement | Result |
+|---|---|
+| Ingest, `POST /v1/messages`, 32 clients, no workers | 10284.2 msg/s, p99 6.0 ms |
+| Drain over 16 endpoints, median of 3 (1 / 2 / 4 / 8 workers) | 3329.1 / 5199.0 / 5593.2 / 4223.7 deliveries/s |
+| Drain of one endpoint, median of 3 (1 / 2 / 4 / 8 workers) | 4190.6 / 4005.0 / 2670.7 / 2001.8 deliveries/s |
+| End-to-end p99 at 500 msg/s, 16 endpoints, 1 to 8 workers | 82.8 to 90.4 ms |
+| End-to-end p50, 1 worker, NOTIFY off vs on | 476.9 to 482.2 ms vs 43.4 to 53.1 ms |
+| `kill -9` of 1 of 2 workers holding 6 deliveries | all 6 delivered after 30.1 s (lease expiry); 0 lost |
+
+Read these as behaviour on one laptop, not production capacity. The single-endpoint drain
+gets *slower* with more workers. Sampled lock waits point at the endpoint row that each
+finish transaction locks to update circuit health. Two of the 24 drain repeats ran about ten
+times slower than the others, and reruns did not reproduce them. Both caveats are reported
+in [`bench/results/README.md`](bench/results/README.md), and the design consequences are in
+[ADR-0005](docs/adr/0005-benchmark-results-and-limits.md).
+
+## What I'd do next
+
+- **Fair claiming across tenants.** One busy tenant can delay others today (FIFO on `run_at`).
+- **Take circuit health off the hot path for a single busy endpoint.** For example, write
+  only when the outcome changes. That removes the per-endpoint lock queue the benchmark found.
+- **A long soak benchmark.** Hours of steady load to measure bloat and autovacuum, then
+  decide `fillfactor` and partitioning from data. Today `fillfactor = 70` on `deliveries`
+  buys no HOT updates (ADR-0005).
+- **Bind secret ciphertexts to their endpoint with AAD.** Also split
+  `RELAY_ALLOW_INSECURE_TARGETS` into separate HTTP and private-network flags.
+- **The demo GIF and trace screenshot** for this README. They are not recorded yet.
+
+## What would change my mind
+
+- **Add Redis or another broker** only if a steady-state profile showed the claim query
+  itself limiting throughput at a rate the product needs. The benchmarks found the finish
+  transaction's endpoint lock instead, and a broker would not remove that.
+- **Partition `deliveries`** if a soak run showed bloat or autovacuum lag growing without
+  bound at the target rate.
+- **Recommend this over River or Svix** only after real production use. Until then, use
+  them (see [ADR-0001](docs/adr/0001-why-build-hookrelay.md)).
 
 ## End-to-end checks
 
@@ -130,7 +204,9 @@ internal/telemetry   slog with trace ids, OpenTelemetry setup, Prometheus metric
 internal/testutil    Testcontainers harness: one container per package, one database per test
 api/openapi.yaml     API contract (kin-openapi tests check routes and real requests/responses against it)
 deploy/              Dockerfile, compose.yaml, k8s/ (Kustomize base + kind overlay)
-scripts/             compose e2e/chaos runner, kind smoke test
+bench/loadgen        load generator: submits through the API, measures from Postgres
+bench/results        raw benchmark output, summaries and environment per run
+scripts/             compose e2e/chaos runner, kind smoke test, bench.sh
 observability/       Prometheus config, 3 alerts, Grafana dashboard
 infra/terraform/     ECS Fargate + RDS + Secrets Manager + ALB (validated, never applied)
 docs/                architecture, runbook, ADRs
@@ -147,7 +223,9 @@ Dependency rule: `cmd/relay` wires everything; `engine` and `httpapi` import `st
 - ADRs: [0001 Why build HookRelay](docs/adr/0001-why-build-hookrelay.md) ·
   [0002 Leases and fencing](docs/adr/0002-leases-fencing-visibility-timeout.md) ·
   [0003 Postgres-only dispatch](docs/adr/0003-postgres-only-dispatch.md) ·
-  [0004 Delivery semantics](docs/adr/0004-delivery-semantics.md)
+  [0004 Delivery semantics](docs/adr/0004-delivery-semantics.md) ·
+  [0005 Benchmark results and limits](docs/adr/0005-benchmark-results-and-limits.md)
+- [Benchmark results](bench/results/README.md)
 
 ## Licence
 
