@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -75,7 +76,7 @@ func TestClaimConcurrentNeverDoubleAssigns(t *testing.T) {
 		wg.Go(func() {
 			id := "worker-" + string(rune('A'+w%26)) + uuid.NewString()[:4]
 			for {
-				got, err := s.Claim(context.Background(), id, batch, 30*time.Second, 100)
+				got, err := s.Claim(context.Background(), id, batch, 30*time.Second, 100, 0)
 				if err != nil {
 					errs <- err
 					return
@@ -157,7 +158,7 @@ func TestReapRequeuesAndKillsAtMaxAttempts(t *testing.T) {
 	testutil.Deliveries(t, pool, 3)
 	const maxAttempts = 3
 
-	claimed, err := s.Claim(ctx, "w", 3, 30*time.Second, 100)
+	claimed, err := s.Claim(ctx, "w", 3, 30*time.Second, 100, 0)
 	if err != nil || len(claimed) != 3 {
 		t.Fatalf("claim: %d %v", len(claimed), err)
 	}
@@ -196,10 +197,10 @@ func TestReleaseRunningGivesAttemptBack(t *testing.T) {
 	s := store.New(pool)
 	ctx := t.Context()
 	testutil.Deliveries(t, pool, 4)
-	if _, err := s.Claim(ctx, "mine", 3, 30*time.Second, 100); err != nil {
+	if _, err := s.Claim(ctx, "mine", 3, 30*time.Second, 100, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Claim(ctx, "other", 1, 30*time.Second, 100); err != nil {
+	if _, err := s.Claim(ctx, "other", 1, 30*time.Second, 100, 0); err != nil {
 		t.Fatal(err)
 	}
 	n, err := s.ReleaseRunning(context.WithoutCancel(ctx), "mine")
@@ -224,19 +225,19 @@ func TestClaimSkipsDisabledAndOpenCircuit(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE endpoints SET circuit_open_until = now() + interval '1 minute' WHERE id = $1`, ep); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.Claim(ctx, "w", 10, time.Minute, 100); len(got) != 0 {
+	if got, _ := s.Claim(ctx, "w", 10, time.Minute, 100, 0); len(got) != 0 {
 		t.Fatalf("claimed %d deliveries for an open circuit", len(got))
 	}
 	if _, err := pool.Exec(ctx, `UPDATE endpoints SET circuit_open_until = now() - interval '1 second', disabled_at = now() WHERE id = $1`, ep); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.Claim(ctx, "w", 10, time.Minute, 100); len(got) != 0 {
+	if got, _ := s.Claim(ctx, "w", 10, time.Minute, 100, 0); len(got) != 0 {
 		t.Fatalf("claimed %d deliveries for a disabled endpoint", len(got))
 	}
 	if _, err := pool.Exec(ctx, `UPDATE endpoints SET disabled_at = NULL WHERE id = $1`, ep); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.Claim(ctx, "w", 10, time.Minute, 100); len(got) != 2 {
+	if got, _ := s.Claim(ctx, "w", 10, time.Minute, 100, 0); len(got) != 2 {
 		t.Fatalf("probe after cooldown should claim both, got %d", len(got))
 	}
 }
@@ -368,7 +369,7 @@ func TestQueueStats(t *testing.T) {
 	s := store.New(pool)
 	ctx := t.Context()
 	testutil.Deliveries(t, pool, 4)
-	if _, err := s.Claim(ctx, "w", 1, time.Minute, 100); err != nil {
+	if _, err := s.Claim(ctx, "w", 1, time.Minute, 100, 0); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := s.Q.QueueDepth(ctx)
@@ -413,7 +414,7 @@ func TestSealerRoundTrip(t *testing.T) {
 
 func claimOne(t *testing.T, s *store.Store, worker string) db.Delivery {
 	t.Helper()
-	got, err := s.Claim(t.Context(), worker, 1, 30*time.Second, 100)
+	got, err := s.Claim(t.Context(), worker, 1, 30*time.Second, 100, 0)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("claim: %d rows, %v", len(got), err)
 	}
@@ -434,4 +435,191 @@ func endpointTenant(t *testing.T, pool *pgxpool.Pool, ep uuid.UUID) uuid.UUID {
 		t.Fatal(err)
 	}
 	return id
+}
+
+// claimCounts returns how many of got belong to each endpoint.
+func claimCounts(got []db.Delivery) map[uuid.UUID]int {
+	out := map[uuid.UUID]int{}
+	for _, d := range got {
+		out[d.EndpointID]++
+	}
+	return out
+}
+
+func runningFor(t *testing.T, pool *pgxpool.Pool, ep uuid.UUID) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM deliveries WHERE endpoint_id=$1 AND state='running'`, ep).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// One endpoint with an old backlog (slow) and one with newer rows (healthy).
+func twoEndpoints(t *testing.T, pool *pgxpool.Pool, slowRows, healthyRows int) (slow, healthy uuid.UUID) {
+	t.Helper()
+	slow = testutil.Deliveries(t, pool, slowRows)
+	healthy = testutil.Deliveries(t, pool, healthyRows)
+	if _, err := pool.Exec(t.Context(), `UPDATE deliveries SET run_at = now() - interval '1 hour' WHERE endpoint_id = $1`, slow); err != nil {
+		t.Fatal(err)
+	}
+	return slow, healthy
+}
+
+func TestClaimPerEndpointCap(t *testing.T) {
+	pool := testutil.NewPool(t)
+	s := store.New(pool)
+	ctx := t.Context()
+	slow, healthy := twoEndpoints(t, pool, 50, 50)
+
+	// The slow endpoint's rows are oldest, but it only gets cap slots; the rest of
+	// the batch is filled from the healthy endpoint (also up to the cap).
+	got, err := s.Claim(ctx, "w1", 16, time.Minute, 100, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := claimCounts(got); c[slow] != 6 || c[healthy] != 6 {
+		t.Fatalf("first claim per endpoint = %v, want slow=6 healthy=6", c)
+	}
+	// Already-running rows count against the cap: the saturated slow endpoint gets
+	// nothing more, healthy keeps being claimed up to its own cap.
+	if _, err := pool.Exec(ctx, `UPDATE deliveries SET state='succeeded', finished_at=now() WHERE endpoint_id=$1 AND state='running'`, healthy); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.Claim(ctx, "w2", 16, time.Minute, 100, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := claimCounts(got); c[slow] != 0 || c[healthy] != 6 {
+		t.Fatalf("second claim per endpoint = %v, want slow=0 healthy=6", c)
+	}
+	if runningFor(t, pool, slow) != 6 || runningFor(t, pool, healthy) != 6 {
+		t.Fatal("running per endpoint exceeds the cap")
+	}
+	// A partially busy endpoint only gets the remaining headroom.
+	if _, err := pool.Exec(ctx, `UPDATE deliveries SET state='succeeded', finished_at=now() WHERE id IN (SELECT id FROM deliveries WHERE endpoint_id=$1 AND state='running' LIMIT 3)`, slow); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.Claim(ctx, "w3", 16, time.Minute, 100, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := claimCounts(got); c[slow] != 3 || c[healthy] != 0 {
+		t.Fatalf("third claim per endpoint = %v, want slow=3 healthy=0", c)
+	}
+	// Rows locked by the over-fetch but not claimed are left untouched.
+	var queuedTouched int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM deliveries WHERE state='queued' AND (attempt<>0 OR locked_by IS NOT NULL)`).Scan(&queuedTouched); err != nil || queuedTouched != 0 {
+		t.Fatalf("over-fetched rows modified: %d %v", queuedTouched, err)
+	}
+}
+
+func TestClaimCapZeroIsUnlimited(t *testing.T) {
+	pool := testutil.NewPool(t)
+	s := store.New(pool)
+	slow, healthy := twoEndpoints(t, pool, 50, 50)
+	got, err := s.Claim(t.Context(), "w", 16, time.Minute, 100, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := claimCounts(got); c[slow] != 16 || c[healthy] != 0 {
+		t.Fatalf("uncapped claim per endpoint = %v, want oldest-first slow=16", c)
+	}
+	got, err = s.Claim(t.Context(), "w", 100, time.Minute, 100, 0)
+	if err != nil || len(got) != 84 {
+		t.Fatalf("uncapped claim got %d rows, want the remaining 84: %v", len(got), err)
+	}
+}
+
+// A saturated endpoint with a large, older backlog must not shadow other
+// endpoints' rows: the scan skips it instead of filling its window with them.
+func TestClaimCapSaturatedBacklogDoesNotStarveOthers(t *testing.T) {
+	pool := testutil.NewPool(t)
+	s := store.New(pool)
+	ctx := t.Context()
+	slow, healthy := twoEndpoints(t, pool, 2000, 10)
+	if got, err := s.Claim(ctx, "slow-holder", 8, time.Minute, 100, 8); err != nil || claimCounts(got)[slow] != 8 {
+		t.Fatalf("saturate slow: %v %v", claimCounts(got), err)
+	}
+	got, err := s.Claim(ctx, "w", 4, time.Minute, 100, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := claimCounts(got); c[healthy] != 4 || c[slow] != 0 {
+		t.Fatalf("claim behind a saturated backlog = %v, want healthy=4", c)
+	}
+}
+
+// Concurrent capped claims (with completions in between) never hand the same row
+// to two workers, and every row is eventually claimed.
+func TestClaimCapConcurrentNeverDoubleAssigns(t *testing.T) {
+	pool := testutil.NewPool(t)
+	s := store.New(pool)
+	const endpoints, perEndpoint, workers, capN = 6, 150, 12, 4
+	for range endpoints {
+		testutil.Deliveries(t, pool, perEndpoint)
+	}
+	var mu sync.Mutex
+	seen := map[uuid.UUID]bool{}
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	deadline := time.Now().Add(30 * time.Second)
+	for w := range workers {
+		wg.Go(func() {
+			id := fmt.Sprintf("cap-worker-%d-%s", w, uuid.NewString()[:8])
+			for time.Now().Before(deadline) {
+				got, err := s.Claim(context.Background(), id, 5, 30*time.Second, 100, capN)
+				if err != nil {
+					errs <- err
+					return
+				}
+				mu.Lock()
+				for _, d := range got {
+					if seen[d.ID] {
+						errs <- errors.New("double claim " + d.ID.String())
+					}
+					seen[d.ID] = true
+				}
+				done := len(seen) == endpoints*perEndpoint
+				mu.Unlock()
+				for _, d := range got {
+					if _, err := pool.Exec(context.Background(), `UPDATE deliveries SET state='succeeded', finished_at=now(), locked_by=NULL, lease_expires_at=NULL WHERE id=$1`, d.ID); err != nil {
+						errs <- err
+						return
+					}
+				}
+				if done {
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if len(seen) != endpoints*perEndpoint {
+		t.Fatalf("claimed %d distinct rows, want %d", len(seen), endpoints*perEndpoint)
+	}
+}
+
+// When one endpoint's backlog fills the whole scan window, the cap trims the batch
+// and Claim immediately claims again so other endpoints fill the remaining slots.
+func TestClaimCapRefillsTrimmedBatchFromOtherEndpoints(t *testing.T) {
+	pool := testutil.NewPool(t)
+	s := store.New(pool)
+	ctx := t.Context()
+	slow, h1 := twoEndpoints(t, pool, 200, 50)
+	h2 := testutil.Deliveries(t, pool, 50)
+	if _, err := pool.Exec(ctx, `UPDATE deliveries SET run_at = now() - CASE WHEN endpoint_id=$1 THEN interval '30 minutes' ELSE interval '10 minutes' END WHERE endpoint_id IN ($1, $2)`, h1, h2); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Claim(ctx, "w", 16, time.Minute, 100, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := claimCounts(got); len(got) != 16 || c[slow] != 6 || c[h1] != 6 || c[h2] != 4 {
+		t.Fatalf("claimed %d: slow=%d h1=%d h2=%d, want 16 = 6+6+4", len(got), c[slow], c[h1], c[h2])
+	}
 }

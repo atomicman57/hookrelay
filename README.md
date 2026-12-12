@@ -120,6 +120,16 @@ make bench      # benchmarks against a local Postgres; see bench/results/README.
 Database tests can also run against an existing server: `HOOKRELAY_TEST_DSN=postgres://... make test`
 (the role needs `CREATEDB`; each test gets its own database).
 
+Configuration is environment variables only (`internal/config`; defaults in
+[`deploy/compose.yaml`](deploy/compose.yaml)). The worker tuning knobs most deployments touch:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RELAY_CONCURRENCY` | `16` | in-flight attempts per worker process |
+| `RELAY_MAX_INFLIGHT_PER_ENDPOINT` | `8` | running deliveries per endpoint across all workers (soft cap), so one slow receiver cannot hold every slot; `0` = unlimited |
+| `RELAY_ATTEMPT_TIMEOUT` | `15s` | hard HTTP deadline per attempt; the lease is twice this |
+| `RELAY_POLL_INTERVAL` | `1s` | claim poll floor (at most 1s); `RELAY_NOTIFY=on` wakes workers sooner |
+
 ## Benchmarks
 
 `make bench` runs the scenarios in [`scripts/bench.sh`](scripts/bench.sh). It uses compiled
@@ -151,8 +161,6 @@ in [`bench/results/README.md`](bench/results/README.md), and the design conseque
 ## What I'd do next
 
 - **Fair claiming across tenants.** One busy tenant can delay others today (FIFO on `run_at`).
-- **Take circuit health off the hot path for a single busy endpoint.** For example, write
-  only when the outcome changes. That removes the per-endpoint lock queue the benchmark found.
 - **A long soak benchmark.** Hours of steady load to measure bloat and autovacuum, then
   decide `fillfactor` and partitioning from data. Today `fillfactor = 70` on `deliveries`
   buys no HOT updates (ADR-0005).

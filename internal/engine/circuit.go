@@ -28,14 +28,23 @@ func (c Circuit) FailingFor(now time.Time) time.Duration {
 	return now.Sub(c.FirstFailureAt)
 }
 
-// NextCircuit is the pure breaker transition. Success closes and resets. Any
-// failure (Retry or Permanent) increments the counter; from the threshold on,
-// each failure (including a failed probe after the cooldown) re-opens with the
-// cooldown doubled: 1m, 2m, 4m ... capped at 1h. There is no explicit half-open
-// state: the first delivery claimed after OpenUntil is the probe.
+// NextCircuit is the pure breaker transition. Success closes and resets. A
+// failure while the circuit is closed (or its cooldown has elapsed) increments
+// the counter; from the threshold on, each such failure (including a failed
+// probe after the cooldown) re-opens with the cooldown doubled: 1m, 2m, 4m ...
+// capped at 1h. There is no explicit half-open state: the first delivery claimed
+// after OpenUntil is the probe.
+//
+// A failure that lands while the circuit is still open is ignored: it comes from
+// an attempt claimed before the circuit opened, so it is no new evidence. Without
+// this, N attempts in flight when a receiver stalls (all timing out together)
+// would count as N consecutive failures and push the cooldown straight to the cap.
 func NextCircuit(prev Circuit, outcome Outcome, now time.Time) Circuit {
 	if outcome == Succeeded {
 		return Circuit{}
+	}
+	if prev.Open(now) {
+		return prev
 	}
 	next := prev
 	next.ConsecutiveFailures++

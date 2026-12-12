@@ -30,7 +30,8 @@ Manual replay grants a fresh budget without resetting attempt history, per ADR-0
 Five consecutive endpoint failures open a database circuit for one minute. Further
 failures double the cooldown up to one hour; a success resets all health fields.
 After cooldown the next claim batch can probe, rather than exactly one request.
-Already-claimed calls may finish while the circuit is open. Continuous failure for
+Already-claimed calls may finish while the circuit is open; their failures do not
+advance the breaker (a late success still closes it). Continuous failure for
 `DisableAfter`, five days by default, disables the endpoint on a failed completion.
 Endpoint recovery re-enables it, resets health, and requeues qualifying dead rows.
 Single-delivery retry leaves endpoint health unchanged.

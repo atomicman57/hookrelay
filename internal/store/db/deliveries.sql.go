@@ -14,60 +14,90 @@ import (
 )
 
 const claimDeliveries = `-- name: ClaimDeliveries :many
-WITH due AS (
-  SELECT d.id FROM deliveries d
+WITH running AS (
+  SELECT r.endpoint_id, count(*)::int AS n FROM deliveries r
+  WHERE r.state = 'running' AND $3::int > 0
+  GROUP BY r.endpoint_id
+), cand AS (
+  SELECT d.id, d.endpoint_id, d.run_at FROM deliveries d
   JOIN endpoints e ON e.id = d.endpoint_id
   WHERE d.state = 'queued' AND d.run_at <= now()
-    AND d.attempt - d.budget_base < $3::int
+    AND d.attempt - d.budget_base < $4::int
     AND e.disabled_at IS NULL
     AND (e.circuit_open_until IS NULL OR e.circuit_open_until <= now())
+    AND d.endpoint_id NOT IN (SELECT b.endpoint_id FROM running b WHERE b.n >= $3::int)
   ORDER BY d.run_at
-  LIMIT $4
+  LIMIT $5
   FOR UPDATE OF d SKIP LOCKED
+), due AS (
+  SELECT ranked.id FROM (
+    SELECT c.id, c.run_at,
+           row_number() OVER (PARTITION BY c.endpoint_id ORDER BY c.run_at, c.id) + COALESCE(r.n, 0) AS slot
+    FROM cand c LEFT JOIN running r ON r.endpoint_id = c.endpoint_id
+  ) ranked
+  WHERE $3::int <= 0 OR ranked.slot <= $3::int
+  ORDER BY ranked.run_at
+  LIMIT $6
 )
 UPDATE deliveries d
 SET state = 'running', attempt = d.attempt + 1,
     locked_by = $1::text, lease_expires_at = now() + $2::interval
 FROM due WHERE d.id = due.id
-RETURNING d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at, d.budget_base
+RETURNING d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at, d.budget_base, (SELECT count(*) FROM cand)::int AS scanned
 `
 
 type ClaimDeliveriesParams struct {
 	WorkerID    string
 	Lease       pgtype.Interval
+	MaxInflight int32
 	MaxAttempts int32
+	Scan        int32
 	Batch       int32
+}
+
+type ClaimDeliveriesRow struct {
+	Delivery Delivery
+	Scanned  int32
 }
 
 // Blueprint 6. One short statement; no work happens inside it and no tx spans the HTTP call. Skips endpoints that are
 // disabled or whose circuit is open, so healthy endpoints are never blocked.
-func (q *Queries) ClaimDeliveries(ctx context.Context, arg ClaimDeliveriesParams) ([]Delivery, error) {
+// max_inflight > 0 caps running deliveries per endpoint (0 = unlimited) so one slow endpoint cannot hold every worker
+// slot: endpoints already at the cap are skipped by the scan (their queued rows never shadow other endpoints), and
+// the scan over-fetches (scan >= batch) so the per-endpoint ranking can drop the excess of a partially busy endpoint
+// and still fill the batch from others. Rows locked but not claimed are released when the statement ends. The cap
+// is soft: concurrent claims from different workers read the running count from their own snapshot.
+// scanned > rows returned means the cap trimmed the batch; Store.Claim then claims again (busy endpoints excluded).
+func (q *Queries) ClaimDeliveries(ctx context.Context, arg ClaimDeliveriesParams) ([]ClaimDeliveriesRow, error) {
 	rows, err := q.db.Query(ctx, claimDeliveries,
 		arg.WorkerID,
 		arg.Lease,
+		arg.MaxInflight,
 		arg.MaxAttempts,
+		arg.Scan,
 		arg.Batch,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []Delivery
+	var items []ClaimDeliveriesRow
 	for rows.Next() {
-		var i Delivery
+		var i ClaimDeliveriesRow
 		if err := rows.Scan(
-			&i.ID,
-			&i.MessageID,
-			&i.EndpointID,
-			&i.State,
-			&i.Attempt,
-			&i.RunAt,
-			&i.LockedBy,
-			&i.LeaseExpiresAt,
-			&i.TraceContext,
-			&i.CreatedAt,
-			&i.FinishedAt,
-			&i.BudgetBase,
+			&i.Delivery.ID,
+			&i.Delivery.MessageID,
+			&i.Delivery.EndpointID,
+			&i.Delivery.State,
+			&i.Delivery.Attempt,
+			&i.Delivery.RunAt,
+			&i.Delivery.LockedBy,
+			&i.Delivery.LeaseExpiresAt,
+			&i.Delivery.TraceContext,
+			&i.Delivery.CreatedAt,
+			&i.Delivery.FinishedAt,
+			&i.Delivery.BudgetBase,
+			&i.Scanned,
 		); err != nil {
 			return nil, err
 		}

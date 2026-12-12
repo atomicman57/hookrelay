@@ -155,7 +155,7 @@ func TestReplayBudgetFencingAndReap(t *testing.T) {
 	s := store.New(pool)
 	ep := testutil.Deliveries(t, pool, 1)
 	ctx := t.Context()
-	first, err := s.Claim(ctx, "original", 1, time.Minute, 100)
+	first, err := s.Claim(ctx, "original", 1, time.Minute, 100, 0)
 	if err != nil || len(first) != 1 {
 		t.Fatalf("claim %v %v", first, err)
 	}
@@ -174,7 +174,7 @@ func TestReplayBudgetFencingAndReap(t *testing.T) {
 	if n, err := s.Q.RetryDeadDelivery(ctx, db.RetryDeadDeliveryParams{ID: d.ID, TenantID: tenant}); err != nil || n != 1 {
 		t.Fatalf("retry %d %v", n, err)
 	}
-	second, err := s.Claim(ctx, "replayed", 1, time.Minute, 100)
+	second, err := s.Claim(ctx, "replayed", 1, time.Minute, 100, 0)
 	if err != nil || len(second) != 1 || second[0].Attempt != 2 || second[0].BudgetBase != 1 {
 		t.Fatalf("replay %v %v", second, err)
 	}
@@ -195,7 +195,7 @@ func TestReplayBudgetFencingAndReap(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].State != db.DeliveryStateQueued {
 		t.Fatalf("fresh budget reaper %v %v", rows, err)
 	}
-	third, err := s.Claim(ctx, "again", 1, time.Minute, 100)
+	third, err := s.Claim(ctx, "again", 1, time.Minute, 100, 0)
 	if err != nil || len(third) != 1 || third[0].Attempt != 3 {
 		t.Fatalf("third %v %v", third, err)
 	}

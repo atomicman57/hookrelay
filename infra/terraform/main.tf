@@ -242,6 +242,7 @@ locals {
       environment = [
         { name = "RELAY_HTTP_ADDR", value = ":8080" },
         { name = "RELAY_LOG_LEVEL", value = "info" },
+        { name = "RELAY_MAX_INFLIGHT_PER_ENDPOINT", value = "8" }, # per endpoint, across all workers; 0 = unlimited
       ]
       secrets = [
         { name = "RELAY_DATABASE_URL", valueFrom = aws_secretsmanager_secret.database_url.arn },

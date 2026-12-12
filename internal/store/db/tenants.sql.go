@@ -46,6 +46,23 @@ func (q *Queries) ArchiveEndpointSecret(ctx context.Context, id uuid.UUID) error
 	return err
 }
 
+const clearEndpointFailures = `-- name: ClearEndpointFailures :execrows
+UPDATE endpoints
+SET consecutive_failures = 0, circuit_open_until = NULL, first_failure_at = NULL
+WHERE id = $1 AND (consecutive_failures <> 0 OR circuit_open_until IS NOT NULL OR first_failure_at IS NOT NULL)
+`
+
+// Success path. A healthy endpoint (the common case) matches no row, so no row lock is
+// taken and concurrent completions for a hot endpoint never serialize. A failure that
+// commits concurrently is ordered after this success, the same result as a serial run.
+func (q *Queries) ClearEndpointFailures(ctx context.Context, id uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, clearEndpointFailures, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const countOpenCircuits = `-- name: CountOpenCircuits :one
 SELECT count(*)::bigint FROM endpoints WHERE circuit_open_until > now() AND disabled_at IS NULL
 `
@@ -288,9 +305,11 @@ func (q *Queries) InsertMessage(ctx context.Context, arg InsertMessageParams) (M
 }
 
 const lockEndpoint = `-- name: LockEndpoint :one
-SELECT id, tenant_id, url, event_types, secrets, disabled_at, consecutive_failures, circuit_open_until, first_failure_at, created_at FROM endpoints WHERE id = $1 FOR UPDATE
+SELECT id, tenant_id, url, event_types, secrets, disabled_at, consecutive_failures, circuit_open_until, first_failure_at, created_at FROM endpoints WHERE id = $1 FOR NO KEY UPDATE
 `
 
+// FOR NO KEY UPDATE (not FOR UPDATE): health writes never change the key, so they must not
+// conflict with the FOR KEY SHARE locks that delivery inserts take through the endpoint_id FK.
 func (q *Queries) LockEndpoint(ctx context.Context, id uuid.UUID) (Endpoint, error) {
 	row := q.db.QueryRow(ctx, lockEndpoint, id)
 	var i Endpoint

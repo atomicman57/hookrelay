@@ -24,22 +24,26 @@ import (
 
 // Config for one worker process. cmd/relay fills it from config.Config.
 type Config struct {
-	WorkerID       string          // stamped into deliveries.locked_by; ReleaseRunning keys on it
-	Concurrency    int             // max in-flight attempts (bounded pool size)
-	PollInterval   time.Duration   // claim poll floor, <= 1s (correctness never depends on NOTIFY)
-	NotifyDebounce time.Duration   // coalesce NOTIFY wake-ups (default 100ms)
-	Notify         bool            // LISTEN on channel "relay" as an accelerator
-	AttemptTimeout time.Duration   // hard deadline per Handle call (15s)
-	Lease          time.Duration   // visibility timeout, = 2 x AttemptTimeout
-	SoftStop       time.Duration   // drain window after ctx is cancelled (20s)
-	ReleaseTimeout time.Duration   // budget for ReleaseRunning after hard stop (5s)
-	ReapEvery      time.Duration   // reaper tick
-	CleanEvery     time.Duration   // cleaner tick
-	RetainSucceed  time.Duration   // cleaner: delete succeeded after (24h)
-	RetainDead     time.Duration   // cleaner: delete dead after (14d)
-	Schedule       []time.Duration // retry schedule; len = attempt budget
-	RetryAfterCap  time.Duration   // cap on receiver-supplied Retry-After
-	DisableAfter   time.Duration   // auto-disable endpoints failing this long (5d)
+	WorkerID    string // stamped into deliveries.locked_by; ReleaseRunning keys on it
+	Concurrency int    // max in-flight attempts (bounded pool size)
+	// MaxInflightPerEndpoint caps running deliveries per endpoint across all workers
+	// (soft cap, enforced by the claim query). 0 = unlimited.
+	MaxInflightPerEndpoint int
+	PollInterval           time.Duration   // claim poll floor, <= 1s (correctness never depends on NOTIFY)
+	NotifyDebounce         time.Duration   // coalesce NOTIFY wake-ups (default 100ms)
+	Notify                 bool            // LISTEN on channel "relay" as an accelerator
+	AttemptTimeout         time.Duration   // hard deadline per Handle call (15s)
+	Lease                  time.Duration   // visibility timeout, = 2 x AttemptTimeout
+	SoftStop               time.Duration   // drain window after ctx is cancelled (20s)
+	ReleaseTimeout         time.Duration   // budget for ReleaseRunning after hard stop (5s)
+	WriteTimeout           time.Duration   // budget for the post-attempt result write (10s), independent of AttemptTimeout
+	ReapEvery              time.Duration   // reaper tick
+	CleanEvery             time.Duration   // cleaner tick
+	RetainSucceed          time.Duration   // cleaner: delete succeeded after (24h)
+	RetainDead             time.Duration   // cleaner: delete dead after (14d)
+	Schedule               []time.Duration // retry schedule; len = attempt budget
+	RetryAfterCap          time.Duration   // cap on receiver-supplied Retry-After
+	DisableAfter           time.Duration   // auto-disable endpoints failing this long (5d)
 }
 
 func (c Config) withDefaults() Config {
@@ -57,6 +61,8 @@ func (c Config) withDefaults() Config {
 	def(&c.Lease, 2*c.AttemptTimeout)
 	def(&c.SoftStop, 20*time.Second)
 	def(&c.ReleaseTimeout, 5*time.Second)
+	def(&c.WriteTimeout, 10*time.Second)
+	c.MaxInflightPerEndpoint = max(0, c.MaxInflightPerEndpoint)
 	def(&c.ReapEvery, 10*time.Second)
 	def(&c.CleanEvery, time.Minute)
 	def(&c.RetainSucceed, 24*time.Hour)
@@ -156,7 +162,7 @@ func (e *Engine) fetchLoop(ctx, workCtx context.Context, wake <-chan struct{}) e
 			return nil
 		}
 		if free > 0 {
-			rows, err := e.store.Claim(ctx, e.cfg.WorkerID, free, e.cfg.Lease, MaxAttempts(e.cfg.Schedule))
+			rows, err := e.store.Claim(ctx, e.cfg.WorkerID, free, e.cfg.Lease, MaxAttempts(e.cfg.Schedule), e.cfg.MaxInflightPerEndpoint)
 			if err != nil && ctx.Err() == nil {
 				e.log.ErrorContext(ctx, "claim failed")
 			}
@@ -216,7 +222,10 @@ func (e *Engine) attempt(workCtx context.Context, d db.Delivery) error {
 		res.Outcome = Retry
 	}
 	took := time.Since(started)
-	err := e.finish(ctx, d, res, started, took, span.SpanContext().TraceID().String())
+	// The result write gets its own budget derived from workCtx, not from the
+	// attempt ctx: a delivery that succeeded at the edge of AttemptTimeout must
+	// still be recorded, or its lease expires and the message is sent again.
+	err := e.finish(trace.ContextWithSpan(workCtx, span), d, res, started, took, span.SpanContext().TraceID().String())
 	if err == nil {
 		e.obs.AttemptFinished(res.Outcome.String(), took)
 	}
@@ -260,10 +269,12 @@ func (e *Engine) handle(ctx context.Context, d db.Delivery) (res Result) {
 		EventType: m.EventType, Payload: m.Payload, MessageAt: m.CreatedAt, URL: ep.Url, Secrets: secrets, TraceContext: d.TraceContext})
 }
 
-// finish commits the fence, audit and endpoint transition together. Serializing
-// endpoint health under a row lock prevents concurrent failures losing increments.
+// finish commits the fence, audit and endpoint transition together. parent is the
+// worker's workCtx, so only a hard stop (or WriteTimeout) abandons the write.
+// Failures serialize endpoint health under a row lock so concurrent failures never
+// lose increments; a success on an already-healthy endpoint takes no endpoint lock.
 func (e *Engine) finish(parent context.Context, d db.Delivery, res Result, started time.Time, took time.Duration, traceID string) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), min(e.cfg.ReleaseTimeout, 2*time.Second))
+	ctx, cancel := context.WithTimeout(parent, e.cfg.WriteTimeout)
 	defer cancel()
 	now := time.Now()
 	state := db.DeliveryStateSucceeded
@@ -303,6 +314,10 @@ func (e *Engine) finish(parent context.Context, d db.Delivery, res Result, start
 			DurationMs: int32(max(0, min(took.Milliseconds(), 2147483647))), StatusCode: status, Error: safeError, ResponseSnippet: responseSnippet(res.Err), Outcome: res.Outcome.String(), TraceID: &traceID}); err != nil {
 			return err
 		}
+		if res.Outcome == Succeeded {
+			_, err := q.ClearEndpointFailures(ctx, d.EndpointID)
+			return err
+		}
 		ep, err := q.LockEndpoint(ctx, d.EndpointID)
 		if err != nil {
 			return err
@@ -315,15 +330,17 @@ func (e *Engine) finish(parent context.Context, d db.Delivery, res Result, start
 			prev.FirstFailureAt = *ep.FirstFailureAt
 		}
 		health := NextCircuit(prev, res.Outcome, now)
-		var until, first *time.Time
-		if !health.OpenUntil.IsZero() {
-			until = &health.OpenUntil
-		}
-		if !health.FirstFailureAt.IsZero() {
-			first = &health.FirstFailureAt
-		}
-		if err := q.UpdateEndpointHealth(ctx, db.UpdateEndpointHealthParams{ID: ep.ID, ConsecutiveFailures: int32(max(0, min(health.ConsecutiveFailures, 2147483647))), CircuitOpenUntil: until, FirstFailureAt: first}); err != nil {
-			return err
+		if health != prev {
+			var until, first *time.Time
+			if !health.OpenUntil.IsZero() {
+				until = &health.OpenUntil
+			}
+			if !health.FirstFailureAt.IsZero() {
+				first = &health.FirstFailureAt
+			}
+			if err := q.UpdateEndpointHealth(ctx, db.UpdateEndpointHealthParams{ID: ep.ID, ConsecutiveFailures: int32(max(0, min(health.ConsecutiveFailures, 2147483647))), CircuitOpenUntil: until, FirstFailureAt: first}); err != nil {
+				return err
+			}
 		}
 		if res.StatusCode == http.StatusGone || health.FailingFor(now) >= e.cfg.DisableAfter {
 			return q.DisableEndpoint(ctx, ep.ID)

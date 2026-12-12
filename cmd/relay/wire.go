@@ -26,7 +26,7 @@ func runWorker(ctx context.Context, _ *slog.Logger, run func(context.Context) er
 
 func engineConfig(c config.Config) engine.Config {
 	return engine.Config{
-		WorkerID: c.WorkerID, Concurrency: c.Concurrency, PollInterval: c.PollInterval, Notify: c.Notify,
+		WorkerID: c.WorkerID, Concurrency: c.Concurrency, MaxInflightPerEndpoint: c.MaxInflightPerEndpoint, PollInterval: c.PollInterval, Notify: c.Notify,
 		AttemptTimeout: c.AttemptTimeout, Lease: c.Lease(), SoftStop: c.SoftStop, ReapEvery: c.ReapEvery,
 		CleanEvery: c.CleanEvery, RetainSucceed: c.RetainSucceed, RetainDead: c.RetainDead,
 		Schedule: c.RetrySchedule, RetryAfterCap: c.RetryAfterCap, DisableAfter: c.DisableAfter,

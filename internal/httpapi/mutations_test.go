@@ -95,7 +95,7 @@ func TestDeliveryReplayListAndRecovery(t *testing.T) {
 		t.Fatal("retry should conflict")
 	}
 	// Claiming again advances the fence; the old completion cannot match.
-	claimed, err := f.s.Claim(ctx, "replay", 1, time.Minute, 100)
+	claimed, err := f.s.Claim(ctx, "replay", 1, time.Minute, 100, 0)
 	if err != nil || len(claimed) != 1 || claimed[0].Attempt != 4 {
 		t.Fatalf("claim %v %v", claimed, err)
 	}

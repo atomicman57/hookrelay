@@ -46,6 +46,41 @@ func TestNextCircuit(t *testing.T) {
 	}
 }
 
+func TestNextCircuitIgnoresFailuresWhileOpen(t *testing.T) {
+	t0 := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	now := t0.Add(time.Hour)
+	open := Circuit{ConsecutiveFailures: 5, OpenUntil: now.Add(30 * time.Second), FirstFailureAt: t0}
+	for _, outcome := range []Outcome{Retry, Permanent} {
+		if got := NextCircuit(open, outcome, now); got != open {
+			t.Fatalf("%v while open changed the breaker: %+v, want %+v", outcome, got, open)
+		}
+	}
+	if got := NextCircuit(open, Succeeded, now); got != (Circuit{}) {
+		t.Fatalf("late success while open should still close: %+v", got)
+	}
+	// At OpenUntil the cooldown is over: the failure is a failed probe and doubles.
+	probe := NextCircuit(open, Retry, open.OpenUntil)
+	if probe.ConsecutiveFailures != 6 || probe.OpenUntil.Sub(open.OpenUntil) != 2*time.Minute || probe.FirstFailureAt != t0 {
+		t.Fatalf("failed probe = %+v", probe)
+	}
+}
+
+// 64 in-flight attempts all failing at the same moment (e.g. a receiver that
+// stalls past the attempt timeout) trip the breaker once, to the base cooldown.
+func TestNextCircuitBurstTripsOnce(t *testing.T) {
+	now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	c := Circuit{}
+	for i := range 64 {
+		c = NextCircuit(c, Retry, now.Add(time.Duration(i)*time.Millisecond))
+	}
+	if c.ConsecutiveFailures != CircuitThreshold {
+		t.Fatalf("failures = %d, want %d", c.ConsecutiveFailures, CircuitThreshold)
+	}
+	if got := c.OpenUntil.Sub(now.Add((CircuitThreshold - 1) * time.Millisecond)); got != CircuitBase {
+		t.Fatalf("cooldown = %v, want %v", got, CircuitBase)
+	}
+}
+
 func TestCircuitFailingFor(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	c := NextCircuit(Circuit{}, Retry, t0)

@@ -186,7 +186,7 @@ func TestEngineReaperRecoversCrashedWorker(t *testing.T) {
 	testutil.Deliveries(t, pool, 10)
 	ctx := t.Context()
 	// A worker claims everything and dies (kill -9): leases are left behind.
-	claimed, err := s.Claim(ctx, "crashed-worker", 10, time.Minute, 100)
+	claimed, err := s.Claim(ctx, "crashed-worker", 10, time.Minute, 100, 0)
 	if err != nil || len(claimed) != 10 {
 		t.Fatalf("claim: %d %v", len(claimed), err)
 	}
@@ -304,7 +304,7 @@ func TestEngineInvariantAfterRandomFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A crashed worker holds 20 leases that nobody will ever finish.
-	if _, err := s.Claim(ctx, "crashed", 20, 200*time.Millisecond, 100); err != nil {
+	if _, err := s.Claim(ctx, "crashed", 20, 200*time.Millisecond, 100, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -521,7 +521,7 @@ func TestEngineCircuitBlocksThenRecovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := store.New(pool)
-	if rows, err := s.Claim(t.Context(), "blocked", 1, time.Second, 100); err != nil || len(rows) != 0 {
+	if rows, err := s.Claim(t.Context(), "blocked", 1, time.Second, 100, 0); err != nil || len(rows) != 0 {
 		t.Fatalf("open circuit claimed %v %v", rows, err)
 	}
 	r := start(t, pool, fastConfig("probe"), engine.HandlerFunc(func(context.Context, engine.Delivery) engine.Result { return engine.Result{Outcome: engine.Succeeded} }))
@@ -574,6 +574,10 @@ func TestEngineCompletionProtectsClaimWhileHealthIsContended(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = blocker.Rollback(ctx) }()
+	// A failing endpoint: the success must reset its health, so it waits on the row.
+	if _, err := pool.Exec(ctx, `UPDATE endpoints SET consecutive_failures=1, first_failure_at=now() WHERE id=$1`, ep); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := blocker.Exec(ctx, `SELECT id FROM endpoints WHERE id=$1 FOR UPDATE`, ep); err != nil {
 		t.Fatal(err)
 	}
@@ -587,7 +591,7 @@ func TestEngineCompletionProtectsClaimWhileHealthIsContended(t *testing.T) {
 	}))
 	waitFor(t, 5*time.Second, "completion waiting on endpoint health", func() bool {
 		var n int
-		err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%name: LockEndpoint :one%'`).Scan(&n)
+		err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%name: ClearEndpointFailures :execrows%'`).Scan(&n)
 		return err == nil && n > 0
 	})
 	waitFor(t, 5*time.Second, "lease expired during completion", func() bool {
@@ -606,6 +610,194 @@ func TestEngineCompletionProtectsClaimWhileHealthIsContended(t *testing.T) {
 	r.stop(t, 5*time.Second)
 	if calls.Load() != 1 {
 		t.Fatalf("handler calls=%d", calls.Load())
+	}
+	if e, err := store.New(pool).Q.GetEndpointByID(ctx, ep); err != nil || e.ConsecutiveFailures != 0 || e.FirstFailureAt != nil {
+		t.Fatalf("success did not reset endpoint health: %+v %v", e, err)
+	}
+}
+
+// Successes on a healthy endpoint never touch (or wait for) the endpoints row, so a
+// hot endpoint's completions do not serialize on it.
+func TestEngineHealthySuccessTakesNoEndpointLock(t *testing.T) {
+	pool := testutil.NewPool(t)
+	const n = 50
+	ep := testutil.Deliveries(t, pool, n)
+	ctx := t.Context()
+	blocker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback(ctx) }()
+	if _, err := blocker.Exec(ctx, `SELECT id FROM endpoints WHERE id=$1 FOR UPDATE`, ep); err != nil {
+		t.Fatal(err)
+	}
+	start(t, pool, fastConfig("healthy"), engine.HandlerFunc(func(context.Context, engine.Delivery) engine.Result {
+		return engine.Result{Outcome: engine.Succeeded, StatusCode: 200}
+	}))
+	waitFor(t, 10*time.Second, "all succeeded while the endpoint row is locked", func() bool {
+		return testutil.StateCounts(t, pool)["succeeded"] == n
+	})
+	if err := blocker.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := store.New(pool).Q.GetEndpointByID(ctx, ep); err != nil || e.ConsecutiveFailures != 0 || e.CircuitOpenUntil != nil || e.FirstFailureAt != nil {
+		t.Fatalf("endpoint health = %+v %v", e, err)
+	}
+}
+
+// A failure's health update (FOR NO KEY UPDATE) does not conflict with the
+// FOR KEY SHARE lock that a concurrent delivery insert takes through the FK.
+func TestEngineFailureDoesNotBlockOnDeliveryInsertLocks(t *testing.T) {
+	pool := testutil.NewPool(t)
+	ep := testutil.Deliveries(t, pool, 1)
+	ctx := t.Context()
+	inserter, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = inserter.Rollback(ctx) }()
+	if _, err := inserter.Exec(ctx, `SELECT id FROM endpoints WHERE id=$1 FOR KEY SHARE`, ep); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fastConfig("keyshare")
+	cfg.Schedule = []time.Duration{0, time.Hour}
+	start(t, pool, cfg, engine.HandlerFunc(func(context.Context, engine.Delivery) engine.Result {
+		return engine.Result{Outcome: engine.Retry, StatusCode: 500}
+	}))
+	waitFor(t, 5*time.Second, "failure recorded while a delivery insert holds KEY SHARE", func() bool {
+		e, err := store.New(pool).Q.GetEndpointByID(ctx, ep)
+		return err == nil && e.ConsecutiveFailures == 1
+	})
+}
+
+// The result write has its own budget: an attempt that succeeds right at the
+// attempt deadline, followed by a slow (> 2s) health write, is still recorded
+// once instead of being dropped and redelivered after lease expiry.
+func TestEngineResultWriteOutlivesAttemptTimeout(t *testing.T) {
+	pool := testutil.NewPool(t)
+	ep := testutil.Deliveries(t, pool, 1)
+	ctx := t.Context()
+	if _, err := pool.Exec(ctx, `UPDATE endpoints SET consecutive_failures=1, first_failure_at=now() WHERE id=$1`, ep); err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback(ctx) }()
+	if _, err := blocker.Exec(ctx, `SELECT id FROM endpoints WHERE id=$1 FOR UPDATE`, ep); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fastConfig("edge")
+	cfg.AttemptTimeout = 200 * time.Millisecond
+	cfg.Lease = 20 * time.Second
+	var calls atomic.Int32
+	start(t, pool, cfg, engine.HandlerFunc(func(ctx context.Context, _ engine.Delivery) engine.Result {
+		calls.Add(1)
+		<-ctx.Done() // the receiver answers 2xx exactly as the attempt deadline fires
+		return engine.Result{Outcome: engine.Succeeded, StatusCode: 200}
+	}))
+	time.Sleep(3 * time.Second) // longer than v0.1.0's 2s result-write budget
+	if err := blocker.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "edge success recorded", func() bool { return testutil.StateCounts(t, pool)["succeeded"] == 1 })
+	var attempts int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM delivery_attempts WHERE outcome='succeeded'`).Scan(&attempts); err != nil || attempts != 1 || calls.Load() != 1 {
+		t.Fatalf("attempts=%d calls=%d err=%v", attempts, calls.Load(), err)
+	}
+}
+
+// Many attempts in flight when a receiver stalls all fail together: the breaker
+// trips once to the base cooldown instead of counting every late failure.
+func TestEngineInflightFailureBurstTripsCircuitOnce(t *testing.T) {
+	pool := testutil.NewPool(t)
+	const n = 32
+	ep := testutil.Deliveries(t, pool, n)
+	cfg := fastConfig("burst")
+	cfg.Concurrency = n
+	cfg.AttemptTimeout = 5 * time.Second
+	cfg.Lease = 10 * time.Second
+	cfg.Schedule = []time.Duration{0, time.Hour, time.Hour} // no re-attempt inside the test window
+	var inflight atomic.Int32
+	release := make(chan struct{})
+	var once sync.Once
+	start(t, pool, cfg, engine.HandlerFunc(func(ctx context.Context, _ engine.Delivery) engine.Result {
+		if inflight.Add(1) == n {
+			once.Do(func() { close(release) })
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return engine.Result{Outcome: engine.Retry, StatusCode: 504}
+	}))
+	waitFor(t, 10*time.Second, "all attempts recorded", func() bool {
+		var c int
+		err := pool.QueryRow(t.Context(), `SELECT count(*) FROM delivery_attempts`).Scan(&c)
+		return err == nil && c == n
+	})
+	if inflight.Load() != n {
+		t.Fatalf("in flight together = %d, want %d", inflight.Load(), n)
+	}
+	var failures int
+	var cooldown time.Duration
+	if err := pool.QueryRow(t.Context(), `SELECT consecutive_failures, (EXTRACT(EPOCH FROM circuit_open_until - now()) * 1e6)::bigint FROM endpoints WHERE id=$1`, ep).Scan(&failures, &cooldown); err != nil {
+		t.Fatal(err)
+	}
+	cooldown *= time.Microsecond
+	if failures != engine.CircuitThreshold || cooldown <= 30*time.Second || cooldown > engine.CircuitBase {
+		t.Fatalf("consecutive_failures=%d cooldown=%v, want %d and ~%v", failures, cooldown, engine.CircuitThreshold, engine.CircuitBase)
+	}
+	if c := testutil.StateCounts(t, pool); c["queued"] != n {
+		t.Fatalf("states = %v, want all %d requeued behind the open circuit", c, n)
+	}
+}
+
+// With a per-endpoint cap, a stalled endpoint holds at most cap worker slots and
+// a healthy endpoint keeps being delivered meanwhile.
+func TestEngineCapsInflightPerEndpoint(t *testing.T) {
+	pool := testutil.NewPool(t)
+	const capN, healthyN = 3, 40
+	slow := testutil.Deliveries(t, pool, 20)
+	healthy := testutil.Deliveries(t, pool, healthyN)
+	if _, err := pool.Exec(t.Context(), `UPDATE deliveries SET run_at = now() - interval '1 hour' WHERE endpoint_id=$1`, slow); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fastConfig("capped")
+	cfg.Concurrency = 16
+	cfg.MaxInflightPerEndpoint = capN
+	cfg.AttemptTimeout = 10 * time.Second
+	cfg.Lease = 20 * time.Second
+	var slowNow, slowMax atomic.Int32
+	unblock := make(chan struct{})
+	r := start(t, pool, cfg, engine.HandlerFunc(func(ctx context.Context, d engine.Delivery) engine.Result {
+		if d.EndpointID != slow {
+			return engine.Result{Outcome: engine.Succeeded, StatusCode: 200}
+		}
+		cur := slowNow.Add(1)
+		defer slowNow.Add(-1)
+		for prev := slowMax.Load(); cur > prev && !slowMax.CompareAndSwap(prev, cur); prev = slowMax.Load() {
+		}
+		select {
+		case <-unblock:
+		case <-ctx.Done():
+		}
+		return engine.Result{Outcome: engine.Succeeded, StatusCode: 200}
+	}))
+	waitFor(t, 10*time.Second, "healthy delivered while slow is stalled", func() bool {
+		var n int
+		err := pool.QueryRow(t.Context(), `SELECT count(*) FROM deliveries WHERE endpoint_id=$1 AND state='succeeded'`, healthy).Scan(&n)
+		return err == nil && n == healthyN
+	})
+	if got := slowNow.Load(); got != capN {
+		t.Fatalf("slow endpoint in flight = %d, want exactly the cap %d", got, capN)
+	}
+	close(unblock)
+	waitFor(t, 10*time.Second, "slow drained after recovery", func() bool { return testutil.StateCounts(t, pool)["succeeded"] == 60 })
+	r.stop(t, 5*time.Second)
+	if slowMax.Load() > capN {
+		t.Fatalf("slow endpoint peaked at %d in flight, cap %d", slowMax.Load(), capN)
 	}
 }
 

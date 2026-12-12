@@ -38,10 +38,18 @@ enqueue story: no outbox, no second store.
 - **Claim** is one statement (`ClaimDeliveries`): CTE with `FOR UPDATE OF d SKIP LOCKED`,
   skipping disabled endpoints and open circuits, setting `state=running`,
   `attempt=attempt+1`, `locked_by`, `lease_expires_at = now() + lease`.
+- **Per-endpoint in-flight cap** (`RELAY_MAX_INFLIGHT_PER_ENDPOINT`, default 8, 0 =
+  unlimited): the claim counts `running` rows per endpoint, skips endpoints already at
+  the cap (so their backlog never shadows other endpoints' rows), over-fetches 4× and
+  ranks candidates per endpoint so a partly busy endpoint only gets its remaining
+  headroom. If the cap trimmed a batch, `Store.Claim` claims again at once. The cap is
+  soft: concurrent claims on different workers can briefly overshoot it.
 - **No transaction is open during the HTTP call.** Long transactions are the main way a
   Postgres queue table bloats.
 - **Finish is fenced** by the attempt number: `WHERE id=$1 AND attempt=$2 AND state='running'`.
-  Zero rows means the lease was lost; the result is discarded.
+  Zero rows means the lease was lost; the result is discarded. The result write has its
+  own 10 s budget derived from the worker context, not the attempt deadline, so a
+  delivery that succeeded at the edge of the attempt timeout is still recorded.
 - **Lease = 2 × attempt timeout** (30 s). No heartbeat: a visibility timeout plus a reaper,
   like Faktory's `reserve_for` or River's timeout + rescuer (ADR-0002).
 - **Reaper** (every replica, `SKIP LOCKED`, batches of 100) requeues expired leases or
@@ -67,8 +75,16 @@ and other 4xx, retries.
 State lives on the endpoint row (`consecutive_failures`, `circuit_open_until`,
 `first_failure_at`) so every worker sees it and the claim query can skip open circuits.
 Five consecutive failures open it for 1 minute, doubling to a 1 hour cap; the first
-claim batch after the cooldown probes the endpoint. `engine.NextCircuit` is the pure
-transition function.
+claim batch after the cooldown probes the endpoint. Failures that land while the circuit
+is already open come from attempts claimed before it opened and are ignored, so a burst
+of in-flight timeouts trips it once instead of jumping to the cap. `engine.NextCircuit`
+is the pure transition function.
+
+A success on a healthy endpoint does not touch the endpoint row (a conditional
+`UPDATE ... WHERE <not healthy>` matches nothing and takes no lock), so completions for
+one hot endpoint do not queue on a row lock. Failures still serialize on the row with
+`FOR NO KEY UPDATE`, which does not conflict with the `FOR KEY SHARE` locks that
+delivery inserts take through the `endpoint_id` foreign key.
 
 ## Observability
 
