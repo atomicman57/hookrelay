@@ -1,0 +1,97 @@
+{
+  "scenario": "chaos",
+  "meta": {
+    "attempt_timeout": "15s",
+    "lease": "30s",
+    "rate": "200",
+    "reap_every": "10s",
+    "receiver_delay": "100ms",
+    "worker_concurrency": "16",
+    "workers": "2"
+  },
+  "started": "2026-12-12T11:16:14.383214+01:00",
+  "finished": "2026-12-12T11:17:34.991149+01:00",
+  "submit": {
+    "target_rate": 200,
+    "concurrency": 64,
+    "warmup_seconds": 5,
+    "window_seconds": 60,
+    "requests": 12000,
+    "accepted": 12000,
+    "errors": 0,
+    "accepted_per_second": 200,
+    "latency": {
+      "count": 12000,
+      "min_ms": 0.486917,
+      "p50_ms": 1.30575,
+      "p95_ms": 4.128542,
+      "p99_ms": 7.785292,
+      "max_ms": 22.61975,
+      "mean_ms": 1.756786354666664
+    }
+  },
+  "delivery": {
+    "deliveries": 12000,
+    "succeeded": 12000,
+    "unfinished": 0,
+    "dead": 0,
+    "waited_seconds": 15.574319375,
+    "end_to_end": {
+      "count": 12000,
+      "min_ms": 100.952,
+      "p50_ms": 4949.371,
+      "p95_ms": 14161.989,
+      "p99_ms": 15109.51,
+      "max_ms": 53405.012,
+      "mean_ms": 5644.206572833349
+    },
+    "succeeded_per_second_in_window": 163.31666666666666
+  },
+  "chaos": {
+    "worker_id": "bench-worker-1",
+    "killed_after_seconds": 20,
+    "running_rows_held_at_kill": 5,
+    "held_rows_succeeded": 5,
+    "recovery_seconds": 53.401869,
+    "rows_still_running": 0,
+    "messages_without_success": 0
+  },
+  "tables": [
+    {
+      "table": "deliveries",
+      "n_live_tup": 12999,
+      "n_dead_tup": 385,
+      "autovacuum_count": 2,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 25820,
+      "total_relation_size_bytes": 7135232
+    },
+    {
+      "table": "delivery_attempts",
+      "n_live_tup": 12996,
+      "n_dead_tup": 0,
+      "autovacuum_count": 2,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 0,
+      "total_relation_size_bytes": 2760704
+    },
+    {
+      "table": "endpoints",
+      "n_live_tup": 1,
+      "n_dead_tup": 41,
+      "autovacuum_count": 2,
+      "n_tup_hot_upd": 12692,
+      "n_tup_upd": 12920,
+      "total_relation_size_bytes": 147456
+    },
+    {
+      "table": "messages",
+      "n_live_tup": 12999,
+      "n_dead_tup": 0,
+      "autovacuum_count": 2,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 0,
+      "total_relation_size_bytes": 7110656
+    }
+  ]
+}

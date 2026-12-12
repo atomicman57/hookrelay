@@ -1,0 +1,13 @@
+== drain endpoints=1 workers=1 (11:09:31 to 11:09:59 UTC): 14 samples, mean active sessions 2.7
+  ClientRead     in 8 of 14 samples
+  cpu            in 10 of 14 samples
+  WALWrite       in 2 of 14 samples
+== drain endpoints=1 workers=8 (11:10:37 to 11:11:05 UTC): 14 samples, mean active sessions 126.5
+  ClientRead     in 11 of 14 samples
+  ProcArray      in 1 of 14 samples
+  tuple          in 14 of 14 samples
+  cpu            in 14 of 14 samples
+  BufferContent  in 4 of 14 samples
+  WALWrite       in 2 of 14 samples
+  transactionid  in 14 of 14 samples
+  LockManager    in 14 of 14 samples

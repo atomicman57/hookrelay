@@ -1,0 +1,66 @@
+{
+  "scenario": "submit",
+  "meta": {
+    "clients": "32",
+    "workers": "0"
+  },
+  "started": "2026-12-12T10:46:12.367085+01:00",
+  "finished": "2026-12-12T10:46:47.40475+01:00",
+  "submit": {
+    "target_rate": 0,
+    "concurrency": 32,
+    "warmup_seconds": 5,
+    "window_seconds": 30,
+    "requests": 348706,
+    "accepted": 348706,
+    "errors": 0,
+    "accepted_per_second": 11623.533333333333,
+    "latency": {
+      "count": 348706,
+      "min_ms": 1.5725,
+      "p50_ms": 2.549875,
+      "p95_ms": 3.800875,
+      "p99_ms": 5.442917,
+      "max_ms": 146.888208,
+      "mean_ms": 2.75208219251458
+    }
+  },
+  "tables": [
+    {
+      "table": "deliveries",
+      "n_live_tup": 401856,
+      "n_dead_tup": 6,
+      "autovacuum_count": 1,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 0,
+      "total_relation_size_bytes": 165978112
+    },
+    {
+      "table": "delivery_attempts",
+      "n_live_tup": 0,
+      "n_dead_tup": 0,
+      "autovacuum_count": 0,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 0,
+      "total_relation_size_bytes": 24576
+    },
+    {
+      "table": "endpoints",
+      "n_live_tup": 1,
+      "n_dead_tup": 0,
+      "autovacuum_count": 0,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 0,
+      "total_relation_size_bytes": 32768
+    },
+    {
+      "table": "messages",
+      "n_live_tup": 401592,
+      "n_dead_tup": 7,
+      "autovacuum_count": 1,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 0,
+      "total_relation_size_bytes": 217202688
+    }
+  ]
+}
