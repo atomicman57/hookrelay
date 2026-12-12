@@ -3,10 +3,9 @@
 -- disabled or whose circuit is open, so healthy endpoints are never blocked.
 -- max_inflight > 0 caps running deliveries per endpoint (0 = unlimited) so one slow endpoint cannot hold every worker
 -- slot: endpoints already at the cap are skipped by the scan (their queued rows never shadow other endpoints), and
--- the scan over-fetches (scan >= batch) so the per-endpoint ranking can drop the excess of a partially busy endpoint
--- and still fill the batch from others. Rows locked but not claimed are released when the statement ends. The cap
--- is soft: concurrent claims from different workers read the running count from their own snapshot.
--- scanned > rows returned means the cap trimmed the batch; Store.Claim then claims again (busy endpoints excluded).
+-- the candidates are ranked per endpoint so a partly busy endpoint only gets its remaining headroom. The cap is soft:
+-- concurrent claims from different workers read the running count from their own snapshot.
+-- scanned > rows returned means the cap trimmed the batch; Store.Claim then claims again (that endpoint is now skipped).
 WITH running AS (
   SELECT r.endpoint_id, count(*)::int AS n FROM deliveries r
   WHERE r.state = 'running' AND sqlc.arg(max_inflight)::int > 0
@@ -20,7 +19,7 @@ WITH running AS (
     AND (e.circuit_open_until IS NULL OR e.circuit_open_until <= now())
     AND d.endpoint_id NOT IN (SELECT b.endpoint_id FROM running b WHERE b.n >= sqlc.arg(max_inflight)::int)
   ORDER BY d.run_at
-  LIMIT sqlc.arg(scan)
+  LIMIT sqlc.arg(batch)
   FOR UPDATE OF d SKIP LOCKED
 ), due AS (
   SELECT ranked.id FROM (
@@ -30,7 +29,6 @@ WITH running AS (
   ) ranked
   WHERE sqlc.arg(max_inflight)::int <= 0 OR ranked.slot <= sqlc.arg(max_inflight)::int
   ORDER BY ranked.run_at
-  LIMIT sqlc.arg(batch)
 )
 UPDATE deliveries d
 SET state = 'running', attempt = d.attempt + 1,

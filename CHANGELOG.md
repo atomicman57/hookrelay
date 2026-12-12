@@ -9,7 +9,40 @@ this file into the GitHub Release notes.
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-12
+## [0.2.0] - 2026-12-12
+
+Fixes the three bottlenecks found by a live stress test of v0.1.0. No migration is
+needed; the new setting defaults to a safe value.
+
+### Added
+
+- `RELAY_MAX_INFLIGHT_PER_ENDPOINT` (default `8`, `0` = unlimited): a soft cap on running
+  deliveries per endpoint across all workers. `ClaimDeliveries` skips endpoints already
+  at the cap, so their backlog does not hide other endpoints' rows. It ranks candidates
+  per endpoint, and claims again at once when the cap trimmed a batch. One
+  slow receiver can no longer hold every worker slot and stall healthy endpoints
+  (head-of-line blocking). Documented in the README, Compose, Kustomize and Terraform.
+
+### Fixed
+
+- **Hot-endpoint lock contention.** A success on an already-healthy endpoint no longer
+  locks or updates the `endpoints` row. A conditional `UPDATE` resets health only when
+  there is failure state to clear. Failure updates lock the row `FOR NO KEY UPDATE`
+  instead of `FOR UPDATE`, so they no longer conflict with the `FOR KEY SHARE` locks
+  that concurrent delivery inserts take through the foreign key. Delivery to one busy
+  endpoint no longer collapses while messages are being submitted to it.
+- **Dropped result writes and duplicate redeliveries.** The result write after the
+  HTTP attempt now has its own 10 s budget from the worker context. Before, it had a
+  2 s budget tied to the attempt. A delivery that succeeded is no longer discarded
+  because that budget ran out, which used to let the lease expire and send the message
+  again.
+- **Circuit-breaker burst amplification.** Failures that land while the circuit is
+  already open are ignored. They come from attempts claimed before it opened. Before,
+  N in-flight attempts timing out together counted as N consecutive failures and
+  pushed the cooldown straight to the 1 h cap. Now such a burst trips the breaker once,
+  to the 1 min base cooldown.
+
+
 
 ### Added
 
@@ -48,5 +81,6 @@ this file into the GitHub Release notes.
 - The OpenAPI contract test validates real requests and responses with kin-openapi,
   and the CI `openapi` job fails on any Spectral warning.
 
-[Unreleased]: https://github.com/atomicman57/hookrelay/compare/v0.1.0...main
+[Unreleased]: https://github.com/atomicman57/hookrelay/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/atomicman57/hookrelay/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/atomicman57/hookrelay/releases/tag/v0.1.0

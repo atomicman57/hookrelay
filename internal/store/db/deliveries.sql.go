@@ -37,7 +37,6 @@ WITH running AS (
   ) ranked
   WHERE $3::int <= 0 OR ranked.slot <= $3::int
   ORDER BY ranked.run_at
-  LIMIT $6
 )
 UPDATE deliveries d
 SET state = 'running', attempt = d.attempt + 1,
@@ -51,7 +50,6 @@ type ClaimDeliveriesParams struct {
 	Lease       pgtype.Interval
 	MaxInflight int32
 	MaxAttempts int32
-	Scan        int32
 	Batch       int32
 }
 
@@ -64,17 +62,15 @@ type ClaimDeliveriesRow struct {
 // disabled or whose circuit is open, so healthy endpoints are never blocked.
 // max_inflight > 0 caps running deliveries per endpoint (0 = unlimited) so one slow endpoint cannot hold every worker
 // slot: endpoints already at the cap are skipped by the scan (their queued rows never shadow other endpoints), and
-// the scan over-fetches (scan >= batch) so the per-endpoint ranking can drop the excess of a partially busy endpoint
-// and still fill the batch from others. Rows locked but not claimed are released when the statement ends. The cap
-// is soft: concurrent claims from different workers read the running count from their own snapshot.
-// scanned > rows returned means the cap trimmed the batch; Store.Claim then claims again (busy endpoints excluded).
+// the candidates are ranked per endpoint so a partly busy endpoint only gets its remaining headroom. The cap is soft:
+// concurrent claims from different workers read the running count from their own snapshot.
+// scanned > rows returned means the cap trimmed the batch; Store.Claim then claims again (that endpoint is now skipped).
 func (q *Queries) ClaimDeliveries(ctx context.Context, arg ClaimDeliveriesParams) ([]ClaimDeliveriesRow, error) {
 	rows, err := q.db.Query(ctx, claimDeliveries,
 		arg.WorkerID,
 		arg.Lease,
 		arg.MaxInflight,
 		arg.MaxAttempts,
-		arg.Scan,
 		arg.Batch,
 	)
 	if err != nil {

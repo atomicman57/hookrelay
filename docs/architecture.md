@@ -40,10 +40,13 @@ enqueue story: no outbox, no second store.
   `attempt=attempt+1`, `locked_by`, `lease_expires_at = now() + lease`.
 - **Per-endpoint in-flight cap** (`RELAY_MAX_INFLIGHT_PER_ENDPOINT`, default 8, 0 =
   unlimited): the claim counts `running` rows per endpoint, skips endpoints already at
-  the cap (so their backlog never shadows other endpoints' rows), over-fetches 4× and
-  ranks candidates per endpoint so a partly busy endpoint only gets its remaining
-  headroom. If the cap trimmed a batch, `Store.Claim` claims again at once. The cap is
-  soft: concurrent claims on different workers can briefly overshoot it.
+  the cap (so their backlog never shadows other endpoints' rows) and ranks candidates per
+  endpoint so a partly busy endpoint only gets its remaining headroom. If the cap trimmed
+  a batch, `Store.Claim` claims again at once (that endpoint is now skipped). The cap is
+  soft: concurrent claims on different workers can briefly overshoot it. Skipping a busy
+  endpoint still walks its queued rows in the `run_at` index, the same cost an open
+  circuit already has, and counting running rows adds a small cost to every claim;
+  `0` removes both.
 - **No transaction is open during the HTTP call.** Long transactions are the main way a
   Postgres queue table bloats.
 - **Finish is fenced** by the attempt number: `WHERE id=$1 AND attempt=$2 AND state='running'`.

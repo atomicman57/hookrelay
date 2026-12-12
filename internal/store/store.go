@@ -60,11 +60,6 @@ func (s *Store) Tx(ctx context.Context, fn func(q *db.Queries) error) error {
 	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error { return fn(s.Q.WithTx(tx)) })
 }
 
-// claimOverfetch is how many candidate rows a capped claim locks per row it may
-// claim, so the per-endpoint cap can drop a busy endpoint's excess and still fill
-// the batch from other endpoints.
-const claimOverfetch = 4
-
 // claimRounds bounds the extra claims made when the cap trimmed a batch.
 const claimRounds = 4
 
@@ -81,16 +76,11 @@ func (s *Store) Claim(ctx context.Context, workerID string, batch int, lease tim
 	var out []db.Delivery
 	for round := 0; round < claimRounds && len(out) < batch; round++ {
 		want := batch - len(out)
-		scan := want
-		if maxInflight > 0 {
-			scan = want * claimOverfetch
-		}
 		rows, err := s.Q.ClaimDeliveries(ctx, db.ClaimDeliveriesParams{
 			WorkerID:    workerID,
 			MaxAttempts: int32(max(1, min(maxAttempts, 1<<20))),
 			Lease:       pgtype.Interval{Microseconds: lease.Microseconds(), Valid: true},
 			MaxInflight: int32(maxInflight), //nolint:gosec // bounded above
-			Scan:        int32(scan),        //nolint:gosec // bounded above
 			Batch:       int32(want),        //nolint:gosec // bounded above
 		})
 		if err != nil {
