@@ -161,6 +161,9 @@ in [`bench/results/README.md`](bench/results/README.md), and the design conseque
 ## What I'd do next
 
 - **Fair claiming across tenants.** One busy tenant can delay others today (FIFO on `run_at`).
+- **Cheaper per-endpoint in-flight counting.** The claim counts running rows for
+  `RELAY_MAX_INFLIGHT_PER_ENDPOINT` on every call. A per-endpoint partial index read
+  only for candidate endpoints would remove most of that cost (ADR-0005, v0.2.0 update).
 - **A long soak benchmark.** Hours of steady load to measure bloat and autovacuum, then
   decide `fillfactor` and partitioning from data. Today `fillfactor = 70` on `deliveries`
   buys no HOT updates (ADR-0005).

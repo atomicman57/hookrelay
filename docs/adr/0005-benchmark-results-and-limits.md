@@ -141,3 +141,23 @@ partitioning is justified by these measurements:
   network latency and tuned Postgres memory, that differ materially from
   these. A reproduction of the slow drain repeats that points to a defect
   would also count.
+
+## Update (v0.2.0)
+
+A live stress test of v0.1.0 confirmed the endpoint-row lock as the single-endpoint
+ceiling and found it worse under concurrent submission: delivery inserts take
+`FOR KEY SHARE` on the endpoint row through the foreign key, which conflicts with
+`FOR UPDATE`. One endpoint fell to 21 to 42 deliveries/s while messages were submitted to
+it, and timed-out result writes caused about 1,300 to 1,500 duplicate redeliveries.
+v0.2.0 changes the finish transaction, as this ADR said a real workload would justify:
+
+- A success on a healthy endpoint no longer locks or writes the endpoint row. Failures
+  still serialize on it, now with `FOR NO KEY UPDATE`, so the breaker stays exact across
+  workers.
+- Failures that land while the circuit is already open no longer advance it.
+- `RELAY_MAX_INFLIGHT_PER_ENDPOINT` (default 8) caps one endpoint's share of the worker
+  pool. Measured trade-offs, from the same laptop: one endpoint alone drains at about
+  1,100/s with the cap versus about 5,000/s with `0`. Near ingest capacity, counting
+  running rows on every claim raised the sustained-load tail (p99 about 0.5 s versus
+  about 50 to 75 ms with the cap off or in v0.1.0). Wide-drain throughput did not
+  regress. A per-endpoint running index read with a memoized lookup is the follow-up.
