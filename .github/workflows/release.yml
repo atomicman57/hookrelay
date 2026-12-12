@@ -1,0 +1,144 @@
+# Runs only when a v* tag is pushed (never on pull requests or branch pushes).
+#
+# image:   build deploy/Dockerfile for the runner's architecture, check that
+#          `relay --version` prints the tag and Trivy-scan it; then build and
+#          push linux/amd64 + linux/arm64 to ghcr.io/<owner>/<repo>, attest
+#          build provenance and generate an SPDX SBOM of the pushed image.
+# release: create the GitHub Release for the tag with the matching CHANGELOG.md
+#          section, generated notes and the SBOM attached.
+#
+# Every action is pinned to a full commit SHA with its release tag in a trailing
+# comment; Dependabot (.github/dependabot.yml) proposes updates.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # github.repository is already lowercase for this repo; GHCR requires it.
+  IMAGE: ghcr.io/${{ github.repository }}
+  SMOKE_TAG: hookrelay:release-smoke
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # push to GHCR
+      id-token: write # sign the provenance attestation
+      attestations: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build native image for the smoke test
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: deploy/Dockerfile
+          load: true
+          tags: ${{ env.SMOKE_TAG }}
+          build-args: VERSION=${{ github.ref_name }}
+      - name: relay --version reports the tag
+        run: |
+          out=$(docker run --rm "$SMOKE_TAG" --version)
+          echo "relay --version: $out"
+          grep -qxF -- "$GITHUB_REF_NAME" <<<"$out"
+      - name: Trivy image scan (gate before pushing)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.SMOKE_TAG }}
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+
+      - name: Image tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push linux/amd64 + linux/arm64
+        id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: VERSION=${{ github.ref_name }}
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - name: SBOM (SPDX) of the pushed image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: spdx-json
+          artifact-name: hookrelay-${{ github.ref_name }}.spdx.json
+          output-file: hookrelay-${{ github.ref_name }}.spdx.json
+          upload-release-assets: false # the release job attaches it
+
+  release:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the GitHub Release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hookrelay-${{ github.ref_name }}.spdx.json
+          path: sbom
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          # The CHANGELOG.md section for this version, if there is one.
+          awk -v v="$version" '
+            /^## \[/ { inside = index($0, "## [" v "]") == 1; next }
+            /^\[[^]]+\]: / { next } # link reference definitions
+            inside' CHANGELOG.md > notes.md
+          {
+            echo
+            echo "Image: \`${IMAGE}:${version}\` (\`${IMAGE}@${DIGEST}\`), linux/amd64 and linux/arm64."
+            echo "Verify provenance: \`gh attestation verify oci://${IMAGE}@${DIGEST} -R ${GITHUB_REPOSITORY}\`"
+          } >> notes.md
+          prerelease=()
+          [[ "$version" == *-* ]] && prerelease=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" sbom/*.json \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --notes-file notes.md "${prerelease[@]}"
