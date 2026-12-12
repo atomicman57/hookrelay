@@ -1,0 +1,82 @@
+{
+  "scenario": "K_healthy_behind_capped_backlog",
+  "started": "2026-12-12T18:33:04.844051+01:00",
+  "finished": "2026-12-12T18:35:50.148055+01:00",
+  "submit": {
+    "target_rate": 1000,
+    "concurrency": 256,
+    "warmup_seconds": 0,
+    "window_seconds": 45,
+    "requests": 44999,
+    "accepted": 44999,
+    "errors": 0,
+    "accepted_per_second": 999.9777777777778,
+    "latency": {
+      "count": 44999,
+      "min_ms": 0.37725,
+      "p50_ms": 0.618791,
+      "p95_ms": 1.015459,
+      "p99_ms": 1.866666,
+      "max_ms": 67.861416,
+      "mean_ms": 0.7565326608591275
+    }
+  },
+  "delivery": {
+    "deliveries": 44999,
+    "succeeded": 40542,
+    "unfinished": 4457,
+    "dead": 0,
+    "waited_seconds": 120.213913584,
+    "end_to_end": {
+      "count": 40546,
+      "min_ms": 15.01,
+      "p50_ms": 63126.537,
+      "p95_ms": 118699.957,
+      "p99_ms": 123551.291,
+      "max_ms": 124685.16,
+      "mean_ms": 63201.21407968692
+    },
+    "succeeded_per_second_in_window": 236.64444444444445
+  },
+  "tables": [
+    {
+      "table": "deliveries",
+      "n_live_tup": 144995,
+      "n_dead_tup": 24283,
+      "autovacuum_count": 2,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 81215,
+      "total_relation_size_bytes": 47284224
+    },
+    {
+      "table": "delivery_attempts",
+      "n_live_tup": 40929,
+      "n_dead_tup": 0,
+      "autovacuum_count": 2,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 0,
+      "total_relation_size_bytes": 8822784
+    },
+    {
+      "table": "endpoints",
+      "n_live_tup": 12,
+      "n_dead_tup": 0,
+      "autovacuum_count": 0,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 0,
+      "total_relation_size_bytes": 65536
+    },
+    {
+      "table": "messages",
+      "n_live_tup": 144999,
+      "n_dead_tup": 0,
+      "autovacuum_count": 1,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 0,
+      "total_relation_size_bytes": 46678016
+    }
+  ],
+  "warnings": [
+    "4457 measured deliveries unfinished after waiting 2m0s; end-to-end percentiles exclude them"
+  ]
+}

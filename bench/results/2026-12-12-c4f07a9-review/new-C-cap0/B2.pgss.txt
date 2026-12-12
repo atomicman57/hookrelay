@@ -1,0 +1,14 @@
+ClaimDeliveries              calls=114808 mean_ms=0.601 max_ms=234.5 total_s=69.0 rows/call=0.98
+FinishDelivery               calls=112497 mean_ms=0.345 max_ms=255.1 total_s=38.9 rows/call=1.00
+InsertMessage                calls=112499 mean_ms=0.089 max_ms=112.6 total_s=10.0 rows/call=1.00
+FanOutDeliveries             calls=47109 mean_ms=0.170 max_ms=89.1 total_s=8.0 rows/call=1.00
+InsertAttempt                calls=112497 mean_ms=0.062 max_ms=68.7 total_s=7.0 rows/call=1.00
+FanOutDeliveries             calls=65390 mean_ms=0.095 max_ms=56.4 total_s=6.2 rows/call=1.00
+ListDeliveriesForMessage     calls=112496 mean_ms=0.032 max_ms=86.3 total_s=3.6 rows/call=1.00
+DeleteFinishedBefore         calls=16 mean_ms=185.134 max_ms=308.7 total_s=3.0 rows/call=0.00
+DeleteOrphanMessages         calls=8 mean_ms=260.784 max_ms=342.6 total_s=2.1 rows/call=0.00
+GetMessage                   calls=112497 mean_ms=0.018 max_ms=57.8 total_s=2.0 rows/call=1.00
+GetEndpointByID              calls=112497 mean_ms=0.015 max_ms=60.8 total_s=1.7 rows/call=1.00
+SELECT $2 FROM ONLY "public" calls=112499 mean_ms=0.013 max_ms=40.3 total_s=1.5 rows/call=1.00
+GetTenantByAPIKeyHash        calls=112500 mean_ms=0.012 max_ms=26.6 total_s=1.4 rows/call=1.00
+ClearEndpointFailures        calls=112497 mean_ms=0.012 max_ms=105.3 total_s=1.4 rows/call=0.00

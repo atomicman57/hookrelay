@@ -158,6 +158,16 @@ times slower than the others, and reruns did not reproduce them. Both caveats ar
 in [`bench/results/README.md`](bench/results/README.md), and the design consequences are in
 [ADR-0005](docs/adr/0005-benchmark-results-and-limits.md).
 
+The [v0.2.0 review stress run](bench/results/2026-12-12-c4f07a9-review/README.md)
+measured `c4f07a9` with the default cap 8. Behind a 100k capped backlog, healthy
+traffic improved from 237/s at p99 123.6 s to 1,000/s at p99 84.8 ms. At a
+sustained 2,500/s, the first run improved p95/p99 from 435.2/567.2 ms to
+55.7/289.7 ms; v0.1.0 was 17.6/46.4 ms. A later cap-8 repeat reached p99
+1,898.9 ms as host load rose, so stable near-capacity latency remains unproven.
+These measurements predate the follow-up running endpoint index. Under READ
+COMMITTED the bound is `cap * concurrent claimers` live, unexpired deliveries
+per endpoint.
+
 ## What I'd do next
 
 - **Fair claiming across tenants.** One busy tenant can delay others today (FIFO on `run_at`).

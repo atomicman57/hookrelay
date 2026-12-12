@@ -9,8 +9,10 @@
 
 -- +goose Up
 CREATE INDEX CONCURRENTLY IF NOT EXISTS deliveries_queued_idx ON deliveries (endpoint_id, run_at) WHERE state = 'queued';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS deliveries_running_endpoint_idx ON deliveries (endpoint_id, lease_expires_at) WHERE state = 'running';
 DROP INDEX CONCURRENTLY IF EXISTS deliveries_claim_idx;
 
 -- +goose Down
+DROP INDEX CONCURRENTLY IF EXISTS deliveries_running_endpoint_idx;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS deliveries_claim_idx ON deliveries (run_at) WHERE state = 'queued';
 DROP INDEX CONCURRENTLY IF EXISTS deliveries_queued_idx;

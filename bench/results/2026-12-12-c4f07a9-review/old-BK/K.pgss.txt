@@ -1,0 +1,14 @@
+ClaimDeliveries              calls=40809 mean_ms=15.762 max_ms=29.5 total_s=643.2 rows/call=1.00
+SELECT count(*), count(*) FI calls=447 mean_ms=18.151 max_ms=40.6 total_s=8.1 rows/call=1.00
+FanOutDeliveries             calls=44999 mean_ms=0.037 max_ms=6.9 total_s=1.7 rows/call=1.00
+FinishDelivery               calls=40838 mean_ms=0.036 max_ms=2.8 total_s=1.5 rows/call=1.00
+InsertMessage                calls=44999 mean_ms=0.025 max_ms=7.6 total_s=1.1 rows/call=1.00
+InsertAttempt                calls=40838 mean_ms=0.026 max_ms=2.9 total_s=1.1 rows/call=1.00
+GetMessage                   calls=40838 mean_ms=0.013 max_ms=11.6 total_s=0.5 rows/call=1.00
+ListDeliveriesForMessage     calls=44999 mean_ms=0.011 max_ms=3.7 total_s=0.5 rows/call=1.00
+GetEndpointByID              calls=40838 mean_ms=0.007 max_ms=0.6 total_s=0.3 rows/call=1.00
+SELECT 1 FROM ONLY "public". calls=40838 mean_ms=0.004 max_ms=0.5 total_s=0.2 rows/call=1.00
+ActiveEndpointSecrets        calls=40839 mean_ms=0.004 max_ms=1.5 total_s=0.2 rows/call=0.00
+DeleteFinishedBefore         calls=16 mean_ms=10.612 max_ms=12.6 total_s=0.2 rows/call=0.00
+SELECT $2 FROM ONLY "public" calls=44999 mean_ms=0.003 max_ms=3.9 total_s=0.1 rows/call=1.00
+ClearEndpointFailures        calls=40838 mean_ms=0.003 max_ms=0.5 total_s=0.1 rows/call=0.00

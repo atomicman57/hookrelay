@@ -1,0 +1,11 @@
+messages=244756 deliveries=244756 succeeded=244756 dead=0 queued=0 running=0 attempts=244756 msgs_without_success=0
+attempt_outcome succeeded=244756
+   1 	INSERT INTO delivery_attempts (delivery_id, attempt, started_at, duration_ms, status_code, error, response_snippet, outcome, trace_id)
+   1 {"time":"","level":"ERROR","msg":"publish","err":"notify: context canceled","trace_id":"86b6458941ff3f654367a236986444f2","span_id":"d281c98c4a2d3188"}
+   1 {"time":"","level":"ERROR","msg":"publish","err":"notify: context canceled","trace_id":"0a686bd2e8285c6b9b362b8bfedb3855","span_id":"dfd8a67581470342"}
+   1 {"time":"","level":"ERROR","msg":"publish","err":"insert message: context canceled","trace_id":"6e92ea0ab6724d0c5843d1e0266855e9","span_id":"f600b7f08a849728"}
+   1 {"time":"","level":"ERROR","msg":"publish","err":"fan out: context canceled","trace_id":"f7e1bf3844b89fa219d78b75137176ea","span_id":"830c804fe37ac00f"}
+   1 {"time":"","level":"ERROR","msg":"publish","err":"fan out: context canceled","trace_id":"a2319626c9e185419a50188bc51c6e56","span_id":"87d7a42d42f5bb62"}
+   1 {"time":"","level":"ERROR","msg":"publish","err":"fan out: context canceled","trace_id":"69b7cc0811423798a61971061c324c13","span_id":"bf09c3c6573c705a"}
+receiver: received=244756 unique_webhook_ids=244756 rejected_sig=0 success_ids=244756 success_total=244756 duplicate_successes=0
+pg_canceled_statements=0 pg_lockendpoint_canceled=0 attempt_write_failed=0

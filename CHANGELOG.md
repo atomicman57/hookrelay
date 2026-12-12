@@ -25,7 +25,9 @@ Fixes the three bottlenecks found by a live stress test of v0.1.0. Includes migr
   Documented in the README, Compose, Kustomize and Terraform.
 - Migration `0003`: replaces `deliveries_claim_idx (run_at)` with
   `deliveries_queued_idx (endpoint_id, run_at) WHERE state = 'queued'`, built and dropped
-  `CONCURRENTLY` so enqueue and claims keep running.
+  `CONCURRENTLY` so enqueue and claims keep running. Adds a partial
+  `deliveries_running_endpoint_idx (endpoint_id, lease_expires_at)` for running
+  counts; retains `deliveries_lease_idx` for reaping.
 
 ### Changed
 
@@ -37,7 +39,7 @@ Fixes the three bottlenecks found by a live stress test of v0.1.0. Includes migr
   endpoints, open circuits and endpoints at their cap first, then probes each remaining
   endpoint's oldest due row and locks up to its headroom with `SKIP LOCKED`. A skipped
   endpoint's backlog is never read: a claim behind a saturated endpoint with 100,000
-  queued rows reads 48 index entries instead of about 100,000. This holds with the cap
+  queued rows reads about 100 index entries instead of about 100,000. This holds with the cap
   off too, for open circuits and disabled endpoints. Endpoints are served oldest due row
   first, each up to its headroom. Claim cost now grows with the number of enabled
   endpoints, about 1 µs per idle endpoint. During a rolling upgrade, v0.1.0 workers

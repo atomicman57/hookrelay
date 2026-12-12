@@ -155,9 +155,25 @@ v0.2.0 changes the finish transaction, as this ADR said a real workload would ju
   still serialize on it, now with `FOR NO KEY UPDATE`, so the breaker stays exact across
   workers.
 - Failures that land while the circuit is already open no longer advance it.
-- `RELAY_MAX_INFLIGHT_PER_ENDPOINT` (default 8) caps one endpoint's share of the worker
-  pool. Measured trade-offs, from the same laptop: one endpoint alone drains at about
-  1,100/s with the cap versus about 5,000/s with `0`. Near ingest capacity, counting
-  running rows on every claim raised the sustained-load tail (p99 about 0.5 s versus
-  about 50 to 75 ms with the cap off or in v0.1.0). Wide-drain throughput did not
-  regress. A per-endpoint running index read with a memoized lookup is the follow-up.
+- `RELAY_MAX_INFLIGHT_PER_ENDPOINT` defaults to 8, with `0` for unlimited.
+  Under READ COMMITTED, claimers see independent snapshots, giving a bound of
+  `cap * concurrent claimers` live, unexpired deliveries per endpoint. Eight
+  concurrent claimers at cap 8 can reach 64; the review run observed 37.
+- Migration `0003` replaces the global queued `run_at` index with a partial
+  `(endpoint_id, run_at)` index, and adds a partial
+  `(endpoint_id, lease_expires_at)` index for running counts. Claims exclude capped
+  endpoints before reading their queued backlog. The lease index remains for
+  the reaper. Each claim still probes eligible endpoints, so a ready-endpoint
+  set could help when many endpoints are idle.
+- The [review stress results](../../bench/results/2026-12-12-c4f07a9-review/README.md)
+  measured `c4f07a9` before the running endpoint index was added. With a 100k capped
+  backlog, healthy delivery improved from 237/s at p99 123.6 s on `da59337` to
+  1,000/s at p99 84.8 ms. Mean claim time fell from 15.762 to 0.058 ms.
+  At 2,500/s, the first cap-8 run improved p95/p99 from 435.2/567.2 to
+  55.7/289.7 ms; v0.1.0 was 17.6/46.4 ms. A later cap-8 repeat reached p99
+  1,898.9 ms, and cap 0 reached 1,686.0 ms as host load rose. Stable tail latency
+  is unproven. Wide drain was 5,451.6/s in the first run and 3,884.7/s on repeat.
+- C2 concurrent hot-endpoint submission kept pace at about 2,015 deliveries/s
+  with zero duplicates or loss. D2 healthy p99 was 57.0 ms, with one breaker
+  trip and recovery 16.13 s after receiver restoration. These short runs do not
+  settle steady-state bloat or production capacity.

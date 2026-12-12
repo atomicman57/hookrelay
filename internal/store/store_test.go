@@ -34,7 +34,7 @@ func TestMigrationsUpDown(t *testing.T) {
 	if fillfactor != "fillfactor=70,autovacuum_vacuum_scale_factor=0.02" {
 		t.Fatalf("deliveries reloptions = %q", fillfactor)
 	}
-	for _, idx := range []string{"deliveries_queued_idx", "deliveries_lease_idx"} {
+	for _, idx := range []string{"deliveries_queued_idx", "deliveries_lease_idx", "deliveries_running_endpoint_idx"} {
 		var pred string
 		var valid bool
 		if err := pool.QueryRow(ctx, `SELECT pg_get_expr(indpred, indrelid), indisvalid FROM pg_index WHERE indexrelid = $1::regclass`, idx).Scan(&pred, &valid); err != nil || pred == "" || !valid {

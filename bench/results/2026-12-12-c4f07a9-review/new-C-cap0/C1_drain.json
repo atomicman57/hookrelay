@@ -1,0 +1,52 @@
+{
+  "scenario": "C1_drain_window",
+  "started": "2026-12-12T18:42:19.793372+01:00",
+  "finished": "2026-12-12T18:42:37.859915+01:00",
+  "drain": {
+    "warmup_seconds": 3,
+    "window_seconds": 15.022358666,
+    "backlog_at_window_start": 153774,
+    "backlog_at_window_end": 84747,
+    "succeeded_in_window": 69027,
+    "succeeded_per_second": 4594.950868549579,
+    "backlog_drained_in_window": false
+  },
+  "tables": [
+    {
+      "table": "deliveries",
+      "n_live_tup": 169231,
+      "n_dead_tup": 163496,
+      "autovacuum_count": 1,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 163490,
+      "total_relation_size_bytes": 96616448
+    },
+    {
+      "table": "delivery_attempts",
+      "n_live_tup": 81862,
+      "n_dead_tup": 0,
+      "autovacuum_count": 0,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 0,
+      "total_relation_size_bytes": 18481152
+    },
+    {
+      "table": "endpoints",
+      "n_live_tup": 1,
+      "n_dead_tup": 0,
+      "autovacuum_count": 0,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 0,
+      "total_relation_size_bytes": 32768
+    },
+    {
+      "table": "messages",
+      "n_live_tup": 169231,
+      "n_dead_tup": 7,
+      "autovacuum_count": 1,
+      "n_tup_hot_upd": 0,
+      "n_tup_upd": 0,
+      "total_relation_size_bytes": 91340800
+    }
+  ]
+}
