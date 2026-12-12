@@ -35,18 +35,25 @@ enqueue story: no outbox, no second store.
 
 ## Delivery path
 
-- **Claim** is one statement (`ClaimDeliveries`): CTE with `FOR UPDATE OF d SKIP LOCKED`,
-  skipping disabled endpoints and open circuits, setting `state=running`,
-  `attempt=attempt+1`, `locked_by`, `lease_expires_at = now() + lease`.
+- **Claim** is one statement (`ClaimDeliveries`) that walks endpoints, not the whole
+  queue. It drops disabled endpoints, open circuits and endpoints at their in-flight cap
+  first, so their queued rows are never read. Then it probes each remaining endpoint's
+  oldest due row: one index-only probe on
+  `deliveries_queued_idx (endpoint_id, run_at) WHERE state='queued'`. Endpoints are served
+  oldest due row first. Each gets up to its headroom, locked with `FOR UPDATE OF d SKIP
+  LOCKED`. The outer `LIMIT` stops as soon as the batch is full, so only returned rows are
+  locked. The claimed rows are set to `state=running`, `attempt=attempt+1`, `locked_by` and
+  `lease_expires_at = now() + lease`. A claim costs one probe per enabled endpoint, about
+  1 µs per idle endpoint (2 ms with 2,000 endpoints). A large backlog on a skipped
+  endpoint costs nothing (ADR-0005).
 - **Per-endpoint in-flight cap** (`RELAY_MAX_INFLIGHT_PER_ENDPOINT`, default 8, 0 =
-  unlimited): the claim counts `running` rows per endpoint, skips endpoints already at
-  the cap (so their backlog never shadows other endpoints' rows) and ranks candidates per
-  endpoint so a partly busy endpoint only gets its remaining headroom. If the cap trimmed
-  a batch, `Store.Claim` claims again at once (that endpoint is now skipped). The cap is
-  soft: concurrent claims on different workers can briefly overshoot it. Skipping a busy
-  endpoint still walks its queued rows in the `run_at` index, the same cost an open
-  circuit already has, and counting running rows adds a small cost to every claim;
-  `0` removes both.
+  unlimited): the claim counts `running` rows with a live lease per endpoint
+  (`deliveries_lease_idx`). Expired leases waiting for the reaper do not count. An
+  endpoint below the cap gets only its remaining headroom. The cap is soft. Under READ
+  COMMITTED each claim counts running rows from its own snapshot, so `W` claims running
+  at the same moment can each fill the same headroom. The bound is `cap × W` running
+  deliveries for one endpoint, where `W` is the number of worker processes claiming at
+  once (each worker runs one claim loop).
 - **No transaction is open during the HTTP call.** Long transactions are the main way a
   Postgres queue table bloats.
 - **Finish is fenced** by the attempt number: `WHERE id=$1 AND attempt=$2 AND state='running'`.

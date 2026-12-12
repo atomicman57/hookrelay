@@ -41,7 +41,7 @@ func TestServeSmoke(t *testing.T) {
 	ctx := t.Context()
 
 	var out bytes.Buffer
-	if err := run(ctx, []string{"migrate", "up"}, &out); err != nil || !strings.Contains(out.String(), "[1 2]") {
+	if err := run(ctx, []string{"migrate", "up"}, &out); err != nil || !strings.Contains(out.String(), "[1 2 3]") {
 		t.Fatalf("migrate: %v %s", err, out.String())
 	}
 	out.Reset()

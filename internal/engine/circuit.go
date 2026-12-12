@@ -39,6 +39,9 @@ func (c Circuit) FailingFor(now time.Time) time.Duration {
 // an attempt claimed before the circuit opened, so it is no new evidence. Without
 // this, N attempts in flight when a receiver stalls (all timing out together)
 // would count as N consecutive failures and push the cooldown straight to the cap.
+//
+// now must come from the clock that gates claims (Postgres now(), see LockEndpoint),
+// so "still open" here means the same thing it meant when the probe was claimed.
 func NextCircuit(prev Circuit, outcome Outcome, now time.Time) Circuit {
 	if outcome == Succeeded {
 		return Circuit{}

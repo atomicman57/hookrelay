@@ -26,8 +26,9 @@ import (
 type Config struct {
 	WorkerID    string // stamped into deliveries.locked_by; ReleaseRunning keys on it
 	Concurrency int    // max in-flight attempts (bounded pool size)
-	// MaxInflightPerEndpoint caps running deliveries per endpoint across all workers
-	// (soft cap, enforced by the claim query). 0 = unlimited.
+	// MaxInflightPerEndpoint caps running deliveries per endpoint across all workers,
+	// enforced by the claim query. 0 = unlimited. Soft: W workers claiming at the same
+	// moment can reach MaxInflightPerEndpoint * W (see store.Claim).
 	MaxInflightPerEndpoint int
 	PollInterval           time.Duration   // claim poll floor, <= 1s (correctness never depends on NOTIFY)
 	NotifyDebounce         time.Duration   // coalesce NOTIFY wake-ups (default 100ms)
@@ -88,6 +89,7 @@ type Engine struct {
 	open    func(sealed []byte) ([]byte, error) // opens endpoint secrets (store.Sealer.Open)
 	log     *slog.Logger
 	obs     Observer
+	now     func() time.Time // worker clock (run_at, finished_at); tests skew it
 }
 
 // New wires an Engine. open decrypts endpoint secrets; obs may be nil.
@@ -99,7 +101,7 @@ func New(cfg Config, s *store.Store, h Handler, open func([]byte) ([]byte, error
 		obs = nopObserver{}
 	}
 	cfg = cfg.withDefaults()
-	return &Engine{cfg: cfg, store: s, handler: h, open: open, log: log.With("component", "engine", "worker_id", cfg.WorkerID), obs: obs}
+	return &Engine{cfg: cfg, store: s, handler: h, open: open, log: log.With("component", "engine", "worker_id", cfg.WorkerID), obs: obs, now: time.Now}
 }
 
 // Config returns the effective (defaulted) configuration.
@@ -213,18 +215,21 @@ func (e *Engine) attempt(workCtx context.Context, d db.Delivery) error {
 	ctx, span := otel.Tracer("hookrelay/engine").Start(ctx, "delivery.attempt", opts...)
 	defer span.End()
 	res := e.handle(ctx, d)
-	// Only the worker's hard stop abandons the claim. An ordinary attempt deadline
+	// Only the worker's hard stop abandons the claim (release then hands it back
+	// without spending budget), and only when the attempt did not succeed: a hard stop
+	// cancels the request, so a failure may be the stop itself, but a success was
+	// delivered and must be recorded or it is sent again. An ordinary attempt deadline
 	// consumes budget and is recorded as Retry.
-	if errors.Is(context.Cause(workCtx), errHardStop) {
+	if res.Outcome != Succeeded && errors.Is(context.Cause(workCtx), errHardStop) {
 		return nil
 	}
 	if res.Outcome != Succeeded && res.Outcome != Retry && res.Outcome != Permanent {
 		res.Outcome = Retry
 	}
 	took := time.Since(started)
-	// The result write gets its own budget derived from workCtx, not from the
-	// attempt ctx: a delivery that succeeded at the edge of AttemptTimeout must
-	// still be recorded, or its lease expires and the message is sent again.
+	// The result write gets its own WriteTimeout budget, not the attempt ctx: a
+	// delivery that succeeded at the edge of AttemptTimeout (or as the worker stops)
+	// must still be recorded, or its lease expires and the message is sent again.
 	err := e.finish(trace.ContextWithSpan(workCtx, span), d, res, started, took, span.SpanContext().TraceID().String())
 	if err == nil {
 		e.obs.AttemptFinished(res.Outcome.String(), took)
@@ -269,14 +274,16 @@ func (e *Engine) handle(ctx context.Context, d db.Delivery) (res Result) {
 		EventType: m.EventType, Payload: m.Payload, MessageAt: m.CreatedAt, URL: ep.Url, Secrets: secrets, TraceContext: d.TraceContext})
 }
 
-// finish commits the fence, audit and endpoint transition together. parent is the
-// worker's workCtx, so only a hard stop (or WriteTimeout) abandons the write.
+// finish commits the fence, audit and endpoint transition together. The attempt has
+// already happened, so the write ignores the worker's stop signals (soft or hard) and
+// is bounded only by WriteTimeout: cancelling it would leave the lease to expire and
+// send the message again. parent supplies values (the trace span) only.
 // Failures serialize endpoint health under a row lock so concurrent failures never
 // lose increments; a success on an already-healthy endpoint takes no endpoint lock.
 func (e *Engine) finish(parent context.Context, d db.Delivery, res Result, started time.Time, took time.Duration, traceID string) error {
-	ctx, cancel := context.WithTimeout(parent, e.cfg.WriteTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), e.cfg.WriteTimeout)
 	defer cancel()
-	now := time.Now()
+	now := e.now()
 	state := db.DeliveryStateSucceeded
 	runAt := d.RunAt
 	var finished *time.Time
@@ -318,10 +325,14 @@ func (e *Engine) finish(parent context.Context, d db.Delivery, res Result, start
 			_, err := q.ClearEndpointFailures(ctx, d.EndpointID)
 			return err
 		}
-		ep, err := q.LockEndpoint(ctx, d.EndpointID)
+		locked, err := q.LockEndpoint(ctx, d.EndpointID)
 		if err != nil {
 			return err
 		}
+		// The breaker runs on the database clock, the one ClaimDeliveries compares
+		// circuit_open_until against: with a worker clock behind it, a failed probe
+		// claimed after the cooldown would look like it landed while still open.
+		ep, dbNow := locked.Endpoint, locked.DbNow
 		prev := Circuit{ConsecutiveFailures: int(ep.ConsecutiveFailures)}
 		if ep.CircuitOpenUntil != nil {
 			prev.OpenUntil = *ep.CircuitOpenUntil
@@ -329,7 +340,7 @@ func (e *Engine) finish(parent context.Context, d db.Delivery, res Result, start
 		if ep.FirstFailureAt != nil {
 			prev.FirstFailureAt = *ep.FirstFailureAt
 		}
-		health := NextCircuit(prev, res.Outcome, now)
+		health := NextCircuit(prev, res.Outcome, dbNow)
 		if health != prev {
 			var until, first *time.Time
 			if !health.OpenUntil.IsZero() {
@@ -342,7 +353,7 @@ func (e *Engine) finish(parent context.Context, d db.Delivery, res Result, start
 				return err
 			}
 		}
-		if res.StatusCode == http.StatusGone || health.FailingFor(now) >= e.cfg.DisableAfter {
+		if res.StatusCode == http.StatusGone || health.FailingFor(dbNow) >= e.cfg.DisableAfter {
 			return q.DisableEndpoint(ctx, ep.ID)
 		}
 		return nil

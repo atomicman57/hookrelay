@@ -60,40 +60,20 @@ func (s *Store) Tx(ctx context.Context, fn func(q *db.Queries) error) error {
 	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error { return fn(s.Q.WithTx(tx)) })
 }
 
-// claimRounds bounds the extra claims made when the cap trimmed a batch.
-const claimRounds = 4
-
 // Claim runs ClaimDeliveries: marks up to batch due deliveries running for workerID,
 // increments attempt (the fencing token) and sets lease_expires_at = now() + lease.
-// maxInflight > 0 caps running deliveries per endpoint across all workers (soft:
-// concurrent claims can overshoot it briefly); 0 means unlimited. When the cap
-// trimmed the batch (one endpoint filled the scan window), it claims again right
-// away: that endpoint is now at its cap and skipped, so other endpoints' rows fill
-// the remaining slots instead of waiting for the next poll.
+// Endpoints are served oldest-due-row first. maxInflight > 0 caps running deliveries
+// per endpoint across all workers; 0 means unlimited. The cap is read from each
+// claim's own snapshot (READ COMMITTED), so W concurrent claims can together put up
+// to maxInflight * W deliveries in flight for one endpoint.
 func (s *Store) Claim(ctx context.Context, workerID string, batch int, lease time.Duration, maxAttempts, maxInflight int) ([]db.Delivery, error) {
-	batch = max(0, min(batch, 1<<20))
-	maxInflight = max(0, min(maxInflight, 1<<20))
-	var out []db.Delivery
-	for round := 0; round < claimRounds && len(out) < batch; round++ {
-		want := batch - len(out)
-		rows, err := s.Q.ClaimDeliveries(ctx, db.ClaimDeliveriesParams{
-			WorkerID:    workerID,
-			MaxAttempts: int32(max(1, min(maxAttempts, 1<<20))),
-			Lease:       pgtype.Interval{Microseconds: lease.Microseconds(), Valid: true},
-			MaxInflight: int32(maxInflight), //nolint:gosec // bounded above
-			Batch:       int32(want),        //nolint:gosec // bounded above
-		})
-		if err != nil {
-			return out, err
-		}
-		for _, r := range rows {
-			out = append(out, r.Delivery)
-		}
-		if len(rows) == 0 || int(rows[0].Scanned) <= len(rows) {
-			break // nothing due, or nothing was trimmed by the cap
-		}
-	}
-	return out, nil
+	return s.Q.ClaimDeliveries(ctx, db.ClaimDeliveriesParams{
+		WorkerID:    workerID,
+		MaxAttempts: int32(max(1, min(maxAttempts, 1<<20))),
+		Lease:       pgtype.Interval{Microseconds: lease.Microseconds(), Valid: true},
+		MaxInflight: int32(max(0, min(maxInflight, 1<<20))), //nolint:gosec // bounded
+		Batch:       int32(max(0, min(batch, 1<<20))),       //nolint:gosec // bounded
+	})
 }
 
 // Finish is the fenced result write.

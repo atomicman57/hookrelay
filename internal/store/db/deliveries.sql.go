@@ -16,84 +16,91 @@ import (
 const claimDeliveries = `-- name: ClaimDeliveries :many
 WITH running AS (
   SELECT r.endpoint_id, count(*)::int AS n FROM deliveries r
-  WHERE r.state = 'running' AND $3::int > 0
+  WHERE $3::int > 0 AND r.state = 'running' AND r.lease_expires_at > now()
   GROUP BY r.endpoint_id
-), cand AS (
-  SELECT d.id, d.endpoint_id, d.run_at FROM deliveries d
-  JOIN endpoints e ON e.id = d.endpoint_id
-  WHERE d.state = 'queued' AND d.run_at <= now()
-    AND d.attempt - d.budget_base < $4::int
-    AND e.disabled_at IS NULL
+), ready AS (
+  SELECT e.id,
+         CASE WHEN $3::int > 0
+              THEN LEAST($3::int - COALESCE(r.n, 0), $4::int)
+              ELSE $4::int END AS headroom,
+         f.oldest
+  FROM endpoints e
+  LEFT JOIN running r ON r.endpoint_id = e.id
+  CROSS JOIN LATERAL (
+    SELECT min(q.run_at) AS oldest FROM deliveries q
+    WHERE q.endpoint_id = e.id AND q.state = 'queued' AND q.run_at <= now()
+  ) f
+  WHERE e.disabled_at IS NULL
     AND (e.circuit_open_until IS NULL OR e.circuit_open_until <= now())
-    AND d.endpoint_id NOT IN (SELECT b.endpoint_id FROM running b WHERE b.n >= $3::int)
-  ORDER BY d.run_at
-  LIMIT $5
-  FOR UPDATE OF d SKIP LOCKED
+    AND ($3::int <= 0 OR COALESCE(r.n, 0) < $3::int)
+    AND f.oldest IS NOT NULL
+  ORDER BY f.oldest, e.id
 ), due AS (
-  SELECT ranked.id FROM (
-    SELECT c.id, c.run_at,
-           row_number() OVER (PARTITION BY c.endpoint_id ORDER BY c.run_at, c.id) + COALESCE(r.n, 0) AS slot
-    FROM cand c LEFT JOIN running r ON r.endpoint_id = c.endpoint_id
-  ) ranked
-  WHERE $3::int <= 0 OR ranked.slot <= $3::int
-  ORDER BY ranked.run_at
+  SELECT c.id FROM ready o
+  CROSS JOIN LATERAL (
+    SELECT d.id FROM deliveries d
+    WHERE d.endpoint_id = o.id AND d.state = 'queued' AND d.run_at <= now()
+      AND d.attempt - d.budget_base < $5::int
+    ORDER BY d.run_at
+    LIMIT o.headroom
+    FOR UPDATE OF d SKIP LOCKED
+  ) c
+  LIMIT $4
 )
 UPDATE deliveries d
 SET state = 'running', attempt = d.attempt + 1,
     locked_by = $1::text, lease_expires_at = now() + $2::interval
 FROM due WHERE d.id = due.id
-RETURNING d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at, d.budget_base, (SELECT count(*) FROM cand)::int AS scanned
+RETURNING d.id, d.message_id, d.endpoint_id, d.state, d.attempt, d.run_at, d.locked_by, d.lease_expires_at, d.trace_context, d.created_at, d.finished_at, d.budget_base
 `
 
 type ClaimDeliveriesParams struct {
 	WorkerID    string
 	Lease       pgtype.Interval
 	MaxInflight int32
-	MaxAttempts int32
 	Batch       int32
+	MaxAttempts int32
 }
 
-type ClaimDeliveriesRow struct {
-	Delivery Delivery
-	Scanned  int32
-}
-
-// Blueprint 6. One short statement; no work happens inside it and no tx spans the HTTP call. Skips endpoints that are
-// disabled or whose circuit is open, so healthy endpoints are never blocked.
-// max_inflight > 0 caps running deliveries per endpoint (0 = unlimited) so one slow endpoint cannot hold every worker
-// slot: endpoints already at the cap are skipped by the scan (their queued rows never shadow other endpoints), and
-// the candidates are ranked per endpoint so a partly busy endpoint only gets its remaining headroom. The cap is soft:
-// concurrent claims from different workers read the running count from their own snapshot.
-// scanned > rows returned means the cap trimmed the batch; Store.Claim then claims again (that endpoint is now skipped).
-func (q *Queries) ClaimDeliveries(ctx context.Context, arg ClaimDeliveriesParams) ([]ClaimDeliveriesRow, error) {
+// Blueprint 6. One short statement; no work happens inside it and no tx spans the HTTP call.
+// The claim walks endpoints, not the whole queue: an endpoint that is disabled, has an open
+// circuit or is at its in-flight cap is filtered out before any of its queued rows are read,
+// so a large backlog behind it costs nothing. Each remaining endpoint is probed once for its
+// oldest due row (index-only on deliveries_queued_idx); endpoints are served oldest-first and
+// each gets at most its headroom, locked with SKIP LOCKED. The outer LIMIT stops the nested
+// loop as soon as the batch is full, so only the rows returned are locked.
+// max_inflight > 0 caps running deliveries per endpoint (0 = unlimited). Leases that have
+// expired but are not reaped yet do not count. Under READ COMMITTED every claimer counts
+// running rows from its own snapshot, so W claims running at the same moment can each fill
+// the same headroom: an endpoint can reach at most max_inflight * W running deliveries.
+func (q *Queries) ClaimDeliveries(ctx context.Context, arg ClaimDeliveriesParams) ([]Delivery, error) {
 	rows, err := q.db.Query(ctx, claimDeliveries,
 		arg.WorkerID,
 		arg.Lease,
 		arg.MaxInflight,
-		arg.MaxAttempts,
 		arg.Batch,
+		arg.MaxAttempts,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ClaimDeliveriesRow
+	var items []Delivery
 	for rows.Next() {
-		var i ClaimDeliveriesRow
+		var i Delivery
 		if err := rows.Scan(
-			&i.Delivery.ID,
-			&i.Delivery.MessageID,
-			&i.Delivery.EndpointID,
-			&i.Delivery.State,
-			&i.Delivery.Attempt,
-			&i.Delivery.RunAt,
-			&i.Delivery.LockedBy,
-			&i.Delivery.LeaseExpiresAt,
-			&i.Delivery.TraceContext,
-			&i.Delivery.CreatedAt,
-			&i.Delivery.FinishedAt,
-			&i.Delivery.BudgetBase,
-			&i.Scanned,
+			&i.ID,
+			&i.MessageID,
+			&i.EndpointID,
+			&i.State,
+			&i.Attempt,
+			&i.RunAt,
+			&i.LockedBy,
+			&i.LeaseExpiresAt,
+			&i.TraceContext,
+			&i.CreatedAt,
+			&i.FinishedAt,
+			&i.BudgetBase,
 		); err != nil {
 			return nil, err
 		}
@@ -461,11 +468,15 @@ func (q *Queries) Notify(ctx context.Context) error {
 }
 
 const oldestQueuedAgeSeconds = `-- name: OldestQueuedAgeSeconds :one
-SELECT COALESCE(EXTRACT(EPOCH FROM (now() - min(run_at))), 0)::float8 AS age
-FROM deliveries WHERE state = 'queued' AND run_at <= now()
+SELECT COALESCE(EXTRACT(EPOCH FROM (now() - min(f.oldest))), 0)::float8 AS age
+FROM endpoints e
+CROSS JOIN LATERAL (
+  SELECT min(q.run_at) AS oldest FROM deliveries q
+  WHERE q.endpoint_id = e.id AND q.state = 'queued' AND q.run_at <= now()
+) f
 `
 
-// Cheap: uses the partial claim index.
+// One index-only probe per endpoint on deliveries_queued_idx.
 func (q *Queries) OldestQueuedAgeSeconds(ctx context.Context) (float64, error) {
 	row := q.db.QueryRow(ctx, oldestQueuedAgeSeconds)
 	var age float64

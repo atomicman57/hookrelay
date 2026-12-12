@@ -50,7 +50,11 @@ type running struct {
 
 func start(t *testing.T, pool *pgxpool.Pool, cfg engine.Config, h engine.Handler) *running {
 	t.Helper()
-	e := engine.New(cfg, store.New(pool), h, identity, nil, nil)
+	return run(t, engine.New(cfg, store.New(pool), h, identity, nil, nil))
+}
+
+func run(t *testing.T, e *engine.Engine) *running {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &running{cancel: cancel, done: make(chan error, 1)}
 	go func() { r.done <- e.Run(ctx) }()
@@ -822,5 +826,76 @@ func TestEngineAuditsBoundedReceiverSnippet(t *testing.T) {
 	}
 	if len(snippet) == 0 || len(snippet) > 1024 || !utf8.ValidString(snippet) || strings.ContainsRune(snippet, 0) {
 		t.Fatal("invalid audit snippet")
+	}
+}
+
+// A delivery that succeeds as the worker hard-stops was delivered: its result is
+// written (the write ignores the stop) instead of being released and sent again.
+func TestEngineHardStopRecordsCompletedSuccess(t *testing.T) {
+	pool := testutil.NewPool(t)
+	testutil.Deliveries(t, pool, 1)
+	cfg := fastConfig("stopping")
+	cfg.AttemptTimeout = 30 * time.Second // only the hard stop ends the attempt
+	cfg.Lease = time.Minute
+	inflight := make(chan struct{})
+	var once sync.Once
+	r := start(t, pool, cfg, engine.HandlerFunc(func(ctx context.Context, _ engine.Delivery) engine.Result {
+		once.Do(func() { close(inflight) })
+		<-ctx.Done() // the receiver's 2xx arrives exactly as the hard stop fires
+		return engine.Result{Outcome: engine.Succeeded, StatusCode: 200}
+	}))
+	select {
+	case <-inflight:
+	case <-time.After(10 * time.Second):
+		t.Fatal("attempt never started")
+	}
+	r.stop(t, 10*time.Second)
+	var state string
+	var attempt, recorded int
+	if err := pool.QueryRow(t.Context(), `SELECT d.state::text, d.attempt, (SELECT count(*) FROM delivery_attempts a WHERE a.delivery_id = d.id AND a.outcome = 'succeeded')
+		FROM deliveries d`).Scan(&state, &attempt, &recorded); err != nil {
+		t.Fatal(err)
+	}
+	if state != "succeeded" || attempt != 1 || recorded != 1 {
+		t.Fatalf("after hard stop: state=%s attempt=%d succeeded attempts=%d, want succeeded/1/1", state, attempt, recorded)
+	}
+}
+
+// The breaker runs on the database clock that gates claims. A worker whose clock is
+// behind still counts a failed probe claimed after the cooldown, and re-opens the
+// circuit with the doubled cooldown instead of ignoring it as an in-flight failure.
+func TestEngineFailedProbeReopensCircuitDespiteWorkerClockSkew(t *testing.T) {
+	pool := testutil.NewPool(t)
+	ep := testutil.Deliveries(t, pool, 1)
+	if _, err := pool.Exec(t.Context(), `UPDATE endpoints SET consecutive_failures = $2,
+		first_failure_at = now() - interval '10 minutes', circuit_open_until = now() - interval '1 second' WHERE id = $1`,
+		ep, engine.CircuitThreshold); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fastConfig("skewed")
+	cfg.Schedule = []time.Duration{0, time.Hour, time.Hour}
+	var probes atomic.Int32
+	e := engine.New(cfg, store.New(pool), engine.HandlerFunc(func(context.Context, engine.Delivery) engine.Result {
+		probes.Add(1)
+		return engine.Result{Outcome: engine.Retry, StatusCode: 503}
+	}), identity, nil, nil)
+	engine.SetClock(e, func() time.Time { return time.Now().Add(-time.Hour) }) // worker clock 1h behind Postgres
+	r := run(t, e)
+	waitFor(t, 10*time.Second, "probe recorded", func() bool {
+		var c int
+		err := pool.QueryRow(t.Context(), `SELECT count(*) FROM delivery_attempts`).Scan(&c)
+		return err == nil && c >= 1
+	})
+	r.stop(t, 10*time.Second)
+	var failures int
+	var cooldown time.Duration
+	if err := pool.QueryRow(t.Context(), `SELECT consecutive_failures, COALESCE((EXTRACT(EPOCH FROM circuit_open_until - now()) * 1e6)::bigint, 0)
+		FROM endpoints WHERE id = $1`, ep).Scan(&failures, &cooldown); err != nil {
+		t.Fatal(err)
+	}
+	cooldown *= time.Microsecond
+	if failures != engine.CircuitThreshold+1 || cooldown <= engine.CircuitBase || cooldown > 2*engine.CircuitBase || probes.Load() != 1 {
+		t.Fatalf("after failed probe: consecutive_failures=%d cooldown=%v probes=%d, want %d, ~%v, 1",
+			failures, cooldown, probes.Load(), engine.CircuitThreshold+1, 2*engine.CircuitBase)
 	}
 }

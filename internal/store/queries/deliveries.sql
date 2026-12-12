@@ -1,40 +1,53 @@
 -- name: ClaimDeliveries :many
--- Blueprint 6. One short statement; no work happens inside it and no tx spans the HTTP call. Skips endpoints that are
--- disabled or whose circuit is open, so healthy endpoints are never blocked.
--- max_inflight > 0 caps running deliveries per endpoint (0 = unlimited) so one slow endpoint cannot hold every worker
--- slot: endpoints already at the cap are skipped by the scan (their queued rows never shadow other endpoints), and
--- the candidates are ranked per endpoint so a partly busy endpoint only gets its remaining headroom. The cap is soft:
--- concurrent claims from different workers read the running count from their own snapshot.
--- scanned > rows returned means the cap trimmed the batch; Store.Claim then claims again (that endpoint is now skipped).
+-- Blueprint 6. One short statement; no work happens inside it and no tx spans the HTTP call.
+-- The claim walks endpoints, not the whole queue: an endpoint that is disabled, has an open
+-- circuit or is at its in-flight cap is filtered out before any of its queued rows are read,
+-- so a large backlog behind it costs nothing. Each remaining endpoint is probed once for its
+-- oldest due row (index-only on deliveries_queued_idx); endpoints are served oldest-first and
+-- each gets at most its headroom, locked with SKIP LOCKED. The outer LIMIT stops the nested
+-- loop as soon as the batch is full, so only the rows returned are locked.
+-- max_inflight > 0 caps running deliveries per endpoint (0 = unlimited). Leases that have
+-- expired but are not reaped yet do not count. Under READ COMMITTED every claimer counts
+-- running rows from its own snapshot, so W claims running at the same moment can each fill
+-- the same headroom: an endpoint can reach at most max_inflight * W running deliveries.
 WITH running AS (
   SELECT r.endpoint_id, count(*)::int AS n FROM deliveries r
-  WHERE r.state = 'running' AND sqlc.arg(max_inflight)::int > 0
+  WHERE sqlc.arg(max_inflight)::int > 0 AND r.state = 'running' AND r.lease_expires_at > now()
   GROUP BY r.endpoint_id
-), cand AS (
-  SELECT d.id, d.endpoint_id, d.run_at FROM deliveries d
-  JOIN endpoints e ON e.id = d.endpoint_id
-  WHERE d.state = 'queued' AND d.run_at <= now()
-    AND d.attempt - d.budget_base < sqlc.arg(max_attempts)::int
-    AND e.disabled_at IS NULL
+), ready AS (
+  SELECT e.id,
+         CASE WHEN sqlc.arg(max_inflight)::int > 0
+              THEN LEAST(sqlc.arg(max_inflight)::int - COALESCE(r.n, 0), sqlc.arg(batch)::int)
+              ELSE sqlc.arg(batch)::int END AS headroom,
+         f.oldest
+  FROM endpoints e
+  LEFT JOIN running r ON r.endpoint_id = e.id
+  CROSS JOIN LATERAL (
+    SELECT min(q.run_at) AS oldest FROM deliveries q
+    WHERE q.endpoint_id = e.id AND q.state = 'queued' AND q.run_at <= now()
+  ) f
+  WHERE e.disabled_at IS NULL
     AND (e.circuit_open_until IS NULL OR e.circuit_open_until <= now())
-    AND d.endpoint_id NOT IN (SELECT b.endpoint_id FROM running b WHERE b.n >= sqlc.arg(max_inflight)::int)
-  ORDER BY d.run_at
-  LIMIT sqlc.arg(batch)
-  FOR UPDATE OF d SKIP LOCKED
+    AND (sqlc.arg(max_inflight)::int <= 0 OR COALESCE(r.n, 0) < sqlc.arg(max_inflight)::int)
+    AND f.oldest IS NOT NULL
+  ORDER BY f.oldest, e.id
 ), due AS (
-  SELECT ranked.id FROM (
-    SELECT c.id, c.run_at,
-           row_number() OVER (PARTITION BY c.endpoint_id ORDER BY c.run_at, c.id) + COALESCE(r.n, 0) AS slot
-    FROM cand c LEFT JOIN running r ON r.endpoint_id = c.endpoint_id
-  ) ranked
-  WHERE sqlc.arg(max_inflight)::int <= 0 OR ranked.slot <= sqlc.arg(max_inflight)::int
-  ORDER BY ranked.run_at
+  SELECT c.id FROM ready o
+  CROSS JOIN LATERAL (
+    SELECT d.id FROM deliveries d
+    WHERE d.endpoint_id = o.id AND d.state = 'queued' AND d.run_at <= now()
+      AND d.attempt - d.budget_base < sqlc.arg(max_attempts)::int
+    ORDER BY d.run_at
+    LIMIT o.headroom
+    FOR UPDATE OF d SKIP LOCKED
+  ) c
+  LIMIT sqlc.arg(batch)
 )
 UPDATE deliveries d
 SET state = 'running', attempt = d.attempt + 1,
     locked_by = sqlc.arg(worker_id)::text, lease_expires_at = now() + sqlc.arg(lease)::interval
 FROM due WHERE d.id = due.id
-RETURNING sqlc.embed(d), (SELECT count(*) FROM cand)::int AS scanned;
+RETURNING d.*;
 
 -- name: FinishDelivery :execrows
 -- Fenced: 0 rows => this worker lost the lease (reaped and re-claimed); discard the result.
@@ -134,9 +147,13 @@ WHERE m.id IN (SELECT m2.id FROM messages m2
 SELECT state, count(*)::bigint AS n FROM deliveries GROUP BY state;
 
 -- name: OldestQueuedAgeSeconds :one
--- Cheap: uses the partial claim index.
-SELECT COALESCE(EXTRACT(EPOCH FROM (now() - min(run_at))), 0)::float8 AS age
-FROM deliveries WHERE state = 'queued' AND run_at <= now();
+-- One index-only probe per endpoint on deliveries_queued_idx.
+SELECT COALESCE(EXTRACT(EPOCH FROM (now() - min(f.oldest))), 0)::float8 AS age
+FROM endpoints e
+CROSS JOIN LATERAL (
+  SELECT min(q.run_at) AS oldest FROM deliveries q
+  WHERE q.endpoint_id = e.id AND q.state = 'queued' AND q.run_at <= now()
+) f;
 
 -- name: Notify :exec
 SELECT pg_notify('relay', '');

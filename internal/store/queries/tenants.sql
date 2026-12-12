@@ -53,7 +53,9 @@ SELECT * FROM messages WHERE id = sqlc.arg(id) AND tenant_id = sqlc.arg(tenant_i
 -- name: LockEndpoint :one
 -- FOR NO KEY UPDATE (not FOR UPDATE): health writes never change the key, so they must not
 -- conflict with the FOR KEY SHARE locks that delivery inserts take through the endpoint_id FK.
-SELECT * FROM endpoints WHERE id = $1 FOR NO KEY UPDATE;
+-- db_now is the database clock the claim query compares circuit_open_until against, so the
+-- breaker transition uses the same clock and worker clock skew cannot misplace a probe.
+SELECT sqlc.embed(endpoints), now()::timestamptz AS db_now FROM endpoints WHERE id = $1 FOR NO KEY UPDATE;
 
 -- name: LockTenantEndpoint :one
 SELECT * FROM endpoints WHERE id = sqlc.arg(id) AND tenant_id = sqlc.arg(tenant_id) FOR UPDATE;

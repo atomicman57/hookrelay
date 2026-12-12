@@ -34,7 +34,8 @@ type Config struct {
 
 	Concurrency int // RELAY_CONCURRENCY: max in-flight attempts per worker
 	// RELAY_MAX_INFLIGHT_PER_ENDPOINT: max running deliveries per endpoint across all
-	// workers (soft cap), so one slow endpoint cannot occupy every worker slot. 0 = unlimited.
+	// workers, so one slow endpoint cannot occupy every worker slot. 0 = unlimited. Soft:
+	// W workers claiming at the same moment can reach MaxInflightPerEndpoint * W.
 	MaxInflightPerEndpoint int
 	PollInterval           time.Duration // RELAY_POLL_INTERVAL: claim poll floor, must be <= 1s
 	Notify                 bool          // RELAY_NOTIFY: LISTEN/NOTIFY accelerator (on|off)
