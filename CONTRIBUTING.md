@@ -30,6 +30,7 @@ Run `make help` for the full list. The ones you will use most:
 | `make up` / `make seed` / `make down` | local Compose stack and a demo tenant |
 | `make e2e` / `make chaos` | isolated Compose stacks: delivery scenarios and `kill -9` lease recovery |
 | `make k8s-validate` / `make kind-test` | render the Kustomize manifests / deploy them to a throwaway kind cluster |
+| `make bench` | benchmark scenarios against compiled binaries and a dedicated local Postgres; writes `bench/results/<date>-<commit>/` (see `bench/results/README.md`) |
 
 ## Checks before opening a PR
 
@@ -50,6 +51,9 @@ actionlint .github/workflows/*.yml                  # when touching workflows
   comment (`uses: owner/action@<sha> # vX.Y.Z`).
 - Documentation states only what has been verified. Benchmark numbers come from
   committed raw results; nothing is described as deployed unless it was.
+- New benchmark results are committed as produced by `make bench` (JSON, `summary.md`,
+  `environment.txt`), from a clean worktree, and are never edited by hand. Explain
+  superseded runs and anomalies in `bench/results/README.md` instead of deleting them.
 
 ## Commits and pull requests
 
