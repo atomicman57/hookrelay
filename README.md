@@ -52,10 +52,11 @@ enough to read in an afternoon. **If you need this in production tomorrow, use R
 | REST API: PATCH endpoint, recover, list deliveries, retry | Implemented, tenant-scoped and contract-tested | `internal/httpapi/routes.go` |
 | Telemetry: slog + trace ids, OTel setup, 8 metrics | Implemented; API/client spans and per-attempt links to submit context | `internal/telemetry` |
 | Fake flaky receiver | Implemented (ok/500/429/slow/410/flaky, verifies signatures) | `cmd/fakereceiver` |
-| Dockerfile, compose, Makefile, CI | GitHub Actions on every PR: lint, test, OpenAPI, image build + Trivy scan, compose e2e + chaos | `deploy/`, `.github/workflows/ci.yml` |
+| Dockerfile, compose, Makefile, CI | GitHub Actions on every PR: lint, test, OpenAPI (Spectral with zero warnings + kin-openapi request/response contract tests), image build + Trivy scan, compose e2e + chaos. Actions pinned to commit SHAs; weekly Dependabot updates | `deploy/`, `.github/workflows/ci.yml`, `.github/dependabot.yml` |
 | Terraform (ECS Fargate, RDS, Secrets Manager, ALB) | Checked in CI (`fmt`, `init -backend=false`, `validate`, `tflint` with the AWS ruleset, `trivy config`); **never planned or applied** | `infra/terraform` |
 | Kubernetes (Kustomize base + kind overlay) | Deployed to a throwaway kind cluster in CI on every PR: delivery smoke test and worker pod-kill with lease recovery, restricted Pod Security, NetworkPolicy. Never run on a real cluster | `deploy/k8s`, `scripts/kind-smoke.sh` |
-| Benchmarks, release workflow | Later milestones (blueprint steps 9–13) | – |
+| Release workflow (tag `v*`) | Added: linux/amd64 + linux/arm64 image on GHCR, build provenance attestation, SPDX SBOM, GitHub Release with changelog notes. **Not yet run by a tag** | `.github/workflows/release.yml` |
+| Benchmarks | Later milestone (blueprint step 10) | – |
 
 There are no benchmark numbers in this repository yet, and nothing has been deployed
 beyond the throwaway kind cluster in CI.
@@ -127,7 +128,7 @@ internal/webhook     Standard Webhooks signing, SSRF-safe sender, status classif
 internal/httpapi     NewServer(Deps) http.Handler, routes.go, middleware, handlers
 internal/telemetry   slog with trace ids, OpenTelemetry setup, Prometheus metrics
 internal/testutil    Testcontainers harness: one container per package, one database per test
-api/openapi.yaml     API contract (a test keeps it in sync with routes.go)
+api/openapi.yaml     API contract (kin-openapi tests check routes and real requests/responses against it)
 deploy/              Dockerfile, compose.yaml, k8s/ (Kustomize base + kind overlay)
 scripts/             compose e2e/chaos runner, kind smoke test
 observability/       Prometheus config, 3 alerts, Grafana dashboard
@@ -142,6 +143,7 @@ Dependency rule: `cmd/relay` wires everything; `engine` and `httpapi` import `st
 
 - [Architecture](docs/architecture.md)
 - [Runbook](docs/runbook.md)
+- [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 - ADRs: [0001 Why build HookRelay](docs/adr/0001-why-build-hookrelay.md) ·
   [0002 Leases and fencing](docs/adr/0002-leases-fencing-visibility-timeout.md) ·
   [0003 Postgres-only dispatch](docs/adr/0003-postgres-only-dispatch.md) ·

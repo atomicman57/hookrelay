@@ -7,14 +7,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"sort"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 	"golang.org/x/time/rate"
-	"gopkg.in/yaml.v3"
 
 	"github.com/atomicman57/hookrelay/internal/store"
 	"github.com/atomicman57/hookrelay/internal/testutil"
@@ -111,36 +108,6 @@ func TestRecovererReturns500(t *testing.T) {
 	resp, body := do(t, h, "GET", "/", "", nil, nil)
 	if resp.StatusCode != http.StatusInternalServerError || !strings.Contains(string(body), `"internal"`) {
 		t.Fatalf("panic = %d %s", resp.StatusCode, body)
-	}
-}
-
-// Contract check: every route in routes.go is in api/openapi.yaml and vice versa.
-func TestRoutesMatchOpenAPI(t *testing.T) {
-	raw, err := os.ReadFile("../../api/openapi.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var spec struct {
-		Paths map[string]map[string]any `yaml:"paths"`
-	}
-	if err := yaml.Unmarshal(raw, &spec); err != nil {
-		t.Fatal(err)
-	}
-	var inSpec, inCode []string
-	for p, ops := range spec.Paths {
-		for m := range ops {
-			if m != "parameters" {
-				inSpec = append(inSpec, strings.ToUpper(m)+" "+p)
-			}
-		}
-	}
-	for _, r := range routes(Deps{}) {
-		inCode = append(inCode, r.pattern)
-	}
-	sort.Strings(inSpec)
-	sort.Strings(inCode)
-	if strings.Join(inSpec, "\n") != strings.Join(inCode, "\n") {
-		t.Fatalf("routes.go and api/openapi.yaml disagree\ncode:\n%s\nspec:\n%s", strings.Join(inCode, "\n"), strings.Join(inSpec, "\n"))
 	}
 }
 
