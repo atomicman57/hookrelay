@@ -285,6 +285,11 @@ func TestE2E(t *testing.T) {
 	}
 	h.mode("ok", nil)
 	h.wait("all drained work delivered", func() bool {
+		// Attempts claimed during the slow phase time out (3s) and count as
+		// failures; five of them open the circuit for a minute, longer than
+		// this wait. How many land depends on claim timing, so skip any
+		// cooldown here as the circuit scenario above does: this checks drain.
+		h.sql(`UPDATE endpoints SET circuit_open_until=now()-interval '1 second' WHERE id=$1 AND circuit_open_until>now()`, h.endpoint)
 		var n int
 		err := h.pool.QueryRow(h.ctx, `SELECT count(*) FROM deliveries WHERE state<>'succeeded'`).Scan(&n)
 		return err == nil && n == 0
