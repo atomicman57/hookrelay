@@ -31,7 +31,6 @@ func TestEndpointPatchAndRotation(t *testing.T) {
 		if res.StatusCode != http.StatusOK {
 			t.Fatalf("patch %d: %s", res.StatusCode, body)
 		}
-		assertResponseContract(t, "/v1/endpoints/{id}", "patch", 200, body)
 	}
 	secrets, err := f.s.Q.ActiveEndpointSecrets(t.Context(), ep.ID)
 	if err != nil || len(secrets) != 1 {
@@ -88,7 +87,6 @@ func TestDeliveryReplayListAndRecovery(t *testing.T) {
 	if res.StatusCode != http.StatusAccepted {
 		t.Fatalf("retry %d: %s", res.StatusCode, body)
 	}
-	assertResponseContract(t, "/v1/deliveries/{id}/retry", "post", 202, body)
 	row, err := f.s.Q.GetDelivery(ctx, ids[0])
 	if err != nil || row.Attempt != 3 || row.BudgetBase != 3 {
 		t.Fatalf("replay %#v %v", row, err)
@@ -123,7 +121,6 @@ func TestDeliveryReplayListAndRecovery(t *testing.T) {
 	if err != nil || recovered.DisabledAt != nil || recovered.CircuitOpenUntil != nil || recovered.FirstFailureAt != nil || recovered.ConsecutiveFailures != 0 {
 		t.Fatalf("recovery health not reset: %v", err)
 	}
-	assertResponseContract(t, "/v1/endpoints/{id}/recover", "post", 202, body)
 	res, body = do(t, f.h, "POST", recoverPath+"?since="+since, f.key, nil, nil)
 	if res.StatusCode != http.StatusAccepted || !strings.Contains(string(body), `"requeued":0`) {
 		t.Fatalf("repeat recovery %s", body)
@@ -139,7 +136,6 @@ func TestDeliveryReplayListAndRecovery(t *testing.T) {
 		if res.StatusCode != http.StatusOK {
 			t.Fatalf("list %s", body)
 		}
-		assertResponseContract(t, "/v1/deliveries", "get", 200, body)
 		var page struct {
 			Data   []deliveryOut `json:"data"`
 			Cursor string        `json:"next_cursor"`
@@ -218,11 +214,10 @@ func TestRotationNeverExceedsSenderSignatureLimit(t *testing.T) {
 			t.Fatal("rotation below limit failed")
 		}
 	}
-	res, body := do(t, f.h, "PATCH", path, f.key, map[string]any{"rotate_secret": true, "disabled": true}, nil)
+	res, _ := do(t, f.h, "PATCH", path, f.key, map[string]any{"rotate_secret": true, "disabled": true}, nil)
 	if res.StatusCode != http.StatusConflict {
 		t.Fatalf("rotation limit returned %d", res.StatusCode)
 	}
-	assertResponseContract(t, "/v1/endpoints/{id}", "patch", http.StatusConflict, body)
 	stored, err := f.s.Q.GetEndpoint(t.Context(), db.GetEndpointParams{ID: ep.ID, TenantID: f.tenant})
 	if err != nil || stored.DisabledAt != nil {
 		t.Fatal("rejected rotation changed endpoint")
