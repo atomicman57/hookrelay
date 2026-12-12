@@ -65,12 +65,14 @@ jobs:
         with:
           node-version: 22
       - name: Spectral lint
-        run: npx --yes @stoplight/spectral-cli@6 lint api/openapi.yaml --fail-severity=error
+        run: npx --yes @stoplight/spectral-cli@6 lint api/openapi.yaml --fail-severity=warn
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
-      - name: routes.go matches openapi.yaml
-        run: go test ./internal/httpapi -run TestRoutesMatchOpenAPI -count=1
+      # kin-openapi contract tests: route table, then real requests/responses
+      # against the handler (the database test uses Testcontainers).
+      - name: handler matches openapi.yaml
+        run: go test -race ./internal/httpapi -run 'OpenAPI$' -count=1 -v
 
   docker:
     runs-on: ubuntu-latest
