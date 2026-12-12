@@ -47,9 +47,12 @@ repeat and a long soak.
 On the final source with `deliveries_running_endpoint_idx`, `make check` passed
 against a fresh local PostgreSQL 16 instance. The 100k backlog regression test
 read 112 index entries with cap 8 and 40 with cap 0 behind an open circuit.
-The benchmark measured 447,839 ns/op, including transaction begin and rollback.
+The benchmark measured 440,161 ns/op, including transaction begin and rollback.
 `final-explain.txt` records a 0.315 ms claim over 100,000 queued capped rows,
 eight live capped leases, and eight healthy endpoints. Only the eight eligible
 endpoints were probed; two supplied the 16 claimed rows. This small running set
 used the existing lease index. The added endpoint/lease index is not claimed as
 the cause of the measured stress improvement. Timing varies with host load.
+
+The final regression fixture seeds 100,008 rows before holding eight live leases,
+so exactly 100,000 rows remain queued on the capped endpoint.

@@ -657,7 +657,7 @@ func TestClaimExpiredLeaseDoesNotConsumeHeadroom(t *testing.T) {
 func capped100k(tb testing.TB, pool *pgxpool.Pool, s *store.Store, capN int) (capped uuid.UUID) {
 	tb.Helper()
 	ctx := tb.Context()
-	capped = testutil.Deliveries(tb, pool, 100_000)
+	capped = testutil.Deliveries(tb, pool, 100_000+capN)
 	if _, err := pool.Exec(ctx, `UPDATE deliveries SET run_at = now() - interval '1 hour' WHERE endpoint_id = $1`, capped); err != nil {
 		tb.Fatal(err)
 	}
