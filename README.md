@@ -55,13 +55,14 @@ enough to read in an afternoon. **If you need this in production tomorrow, use R
 | Dockerfile, compose, Makefile, CI | GitHub Actions on every PR: lint, test, OpenAPI (Spectral with zero warnings + kin-openapi request/response contract tests), image build + Trivy scan, compose e2e + chaos. Actions pinned to commit SHAs; weekly Dependabot updates | `deploy/`, `.github/workflows/ci.yml`, `.github/dependabot.yml` |
 | Terraform (ECS Fargate, RDS, Secrets Manager, ALB) | Checked in CI (`fmt`, `init -backend=false`, `validate`, `tflint` with the AWS ruleset, `trivy config`); **never planned or applied** | `infra/terraform` |
 | Kubernetes (Kustomize base + kind overlay) | Deployed to a throwaway kind cluster in CI on every PR: delivery smoke test and worker pod-kill with lease recovery, restricted Pod Security, NetworkPolicy. Never run on a real cluster | `deploy/k8s`, `scripts/kind-smoke.sh` |
-| Release workflow (tag `v*`) | Added: linux/amd64 + linux/arm64 image on GHCR, build provenance attestation, SPDX SBOM, GitHub Release with changelog notes. **Not yet run by a tag** | `.github/workflows/release.yml` |
+| Release workflow (tag `v*`) | Added: linux/amd64 + linux/arm64 image on GHCR, build provenance attestation, SPDX SBOM, GitHub Release with changelog notes. Run for [`v0.1.0`](https://github.com/atomicman57/hookrelay/releases/tag/v0.1.0) | `.github/workflows/release.yml` |
 | Benchmarks (`make bench`) | Load generator + scenario runner; measured on one laptop against a real Postgres, raw results committed. See [Benchmarks](#benchmarks) | `bench/`, `scripts/bench.sh`, `bench/results/` |
 
 What has **not** happened: `terraform plan` and `terraform apply` have never been run, so
-no AWS resources exist. The release workflow has never been triggered by a tag, so no image
-is published on GHCR and there is no GitHub Release. Nothing has been deployed beyond the
-throwaway kind cluster in CI.
+no AWS resources exist. Nothing has been deployed beyond the throwaway kind cluster in CI.
+The release workflow has been run by the `v0.1.0` tag:
+[`v0.1.0`](https://github.com/atomicman57/hookrelay/releases/tag/v0.1.0) is published, with the
+multi-arch (linux/amd64 and linux/arm64) image `ghcr.io/atomicman57/hookrelay:0.1.0` on GHCR.
 
 ## Quickstart: the five-minute demo
 
@@ -130,7 +131,9 @@ under [`bench/results/`](bench/results/README.md).
 
 Headline numbers from [the current run](bench/results/2026-12-12-22bc1ec/summary.md). It ran
 on one Apple M3 Max laptop with PostgreSQL 16.13 at default memory settings, everything on
-the same machine and 16 delivery slots per worker:
+the same machine and 16 delivery slots per worker. Compose (`deploy/compose.yaml`) and the
+Testcontainers database tests use PostgreSQL 17, so the benchmarks ran on a different major
+version (16.13):
 
 | Measurement | Result |
 |---|---|

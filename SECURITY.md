@@ -6,8 +6,8 @@ limitations below before running it anywhere that matters.
 
 ## Supported versions
 
-No version has been tagged yet. Security fixes land on `main` only. Once releases
-exist, only the latest minor release will receive fixes.
+The latest release is [`v0.1.0`](https://github.com/atomicman57/hookrelay/releases/tag/v0.1.0).
+Security fixes land on `main`, and only the latest minor release receives fixes.
 
 ## Reporting a vulnerability
 
@@ -43,8 +43,9 @@ What the code does today (details in the [README](README.md#security-and-storage
   use a read-only root filesystem and drop all capabilities; the kind overlay enforces
   the restricted Pod Security standard.
 - **Supply chain:** GitHub Actions pinned to commit SHAs, weekly Dependabot updates,
-  Trivy image and configuration scans in CI. The release workflow (not yet run by a
-  tag) attests build provenance and attaches an SPDX SBOM.
+  Trivy image and configuration scans in CI. The release workflow (run for
+  [`v0.1.0`](https://github.com/atomicman57/hookrelay/releases/tag/v0.1.0)) attests build
+  provenance and attaches an SPDX SBOM.
 
 ## Known limitations
 
