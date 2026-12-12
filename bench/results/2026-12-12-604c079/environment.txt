@@ -1,0 +1,22 @@
+date_utc: 2026-12-12T09:46:10Z
+commit: 604c0794da0d98424c1d7fbfa54bec410db7736c
+relay_version: 604c079
+worktree_clean: no
+os: Darwin 24.6.0 arm64
+macos: 15.6.1
+cpu: Apple M3 Max (16 logical CPUs)
+memory_bytes: 51539607552
+go: go version go1.27.5 darwin/arm64
+postgres: PostgreSQL 16.13 (Homebrew) on aarch64-apple-darwin24.6.0, compiled by Apple clang version 17.0.0 (clang-1700.6.3.2), 64-bit
+postgres_mode: dedicated pg_ctl instance on 127.0.0.1:55432
+postgres_shared_buffers: 128MB
+postgres_max_connections: 300
+postgres_synchronous_commit: on
+postgres_fsync: on
+postgres_wal_level: replica
+postgres_work_mem: 4MB
+postgres_autovacuum: on
+postgres_autovacuum_naptime: 1min
+settings: warmup=5s duration=30s wait=3m worker_concurrency=16 worker_counts=[1 2 4 8] submit_clients=32 rate_clients=64 e2e_rates=[500 2000] notify_rates=[20 200] fill=20s repeats=3 wide_tenants=16 chaos_rate=200 chaos_delay=100ms chaos_duration=60s chaos_kill_after=20s
+relay_env: RELAY_ALLOW_INSECURE_TARGETS=true RELAY_LOG_LEVEL=warn RELAY_RATE_LIMIT_RPS=1000000 (other settings default)
+scenarios: submit workers drain drain-wide notify chaos
