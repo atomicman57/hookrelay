@@ -23,10 +23,10 @@ SUBMIT_CONCURRENCY=${BENCH_SUBMIT_CONCURRENCY:-32} # closed-loop HTTP clients
 RATE_CONCURRENCY=${BENCH_RATE_CONCURRENCY:-64} # HTTP clients available to fixed-rate runs
 E2E_RATES=${BENCH_E2E_RATES:-"500 2000"}       # msg/s for the worker sweep
 NOTIFY_RATES=${BENCH_NOTIFY_RATES:-"20 200"}   # msg/s, 1 worker, NOTIFY on and off
-FILL=${BENCH_FILL:-20s}                        # closed-loop backlog fill before a drain
+FILL=${BENCH_FILL:-30s}                        # closed-loop backlog fill before a drain
 REPEATS=${BENCH_REPEATS:-3}                    # runs of each drain configuration
 WIDE_TENANTS=${BENCH_WIDE_TENANTS:-16}         # tenants (1 endpoint each): worker sweep and drain-wide
-CHAOS_RATE=${BENCH_CHAOS_RATE:-200}
+CHAOS_RATE=${BENCH_CHAOS_RATE:-100}            # below one worker's capacity at CHAOS_DELAY (16 slots / 100ms = 160/s)
 CHAOS_DELAY=${BENCH_CHAOS_DELAY:-100ms}        # receiver delay, so deliveries are in flight at the kill
 CHAOS_DURATION=${BENCH_CHAOS_DURATION:-60s}
 CHAOS_KILL_AFTER=${BENCH_CHAOS_KILL_AFTER:-20s}
@@ -224,6 +224,7 @@ scenario_chaos() {
 
 # --- main ---------------------------------------------------------------------
 for p in "$API_PORT" "$RECEIVER_PORT"; do port_free "$p" || die "port $p is in use"; done
+worktree_clean=$([[ -z "$(git status --porcelain)" ]] && echo yes || echo no) # before $OUT exists
 mkdir -p "$OUT" "$LOGS"
 ulimit -n 4096 2>/dev/null || true
 
@@ -246,7 +247,7 @@ relay_env=(
   echo "date_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "commit: $(git rev-parse HEAD)"
   echo "relay_version: $version"
-  echo "worktree_clean: $([[ -z "$(git status --porcelain)" ]] && echo yes || echo no)"
+  echo "worktree_clean: $worktree_clean"
   echo "os: $(uname -srm)"
   if command -v sw_vers >/dev/null; then echo "macos: $(sw_vers -productVersion)"; fi
   if command -v sysctl >/dev/null; then
