@@ -5,35 +5,62 @@ info:
   description: |
     Signed webhook delivery (Standard Webhooks v1) on Postgres.
     Delivery is at-least-once and unordered; receivers dedupe on `webhook-id`.
+  contact:
+    name: HookRelay maintainers
+    url: https://github.com/atomicman57/hookrelay
   license:
     name: MIT
+    identifier: MIT
 servers:
   - url: http://localhost:8080
 security:
   - apiKey: []
+tags:
+  - name: Operations
+    description: Liveness, readiness and Prometheus metrics. No authentication.
+  - name: Endpoints
+    description: Receiver URLs, their signing secrets and circuit state.
+  - name: Messages
+    description: Events published by a tenant and fanned out to matching endpoints.
+  - name: Deliveries
+    description: One message to one endpoint, including dead-letter replay.
 paths:
   /healthz:
     get:
+      operationId: getHealthz
+      tags: [Operations]
       summary: Liveness
+      description: Returns 200 while the process is running. It does not check the database.
       security: []
       responses:
         "200": { description: Process is alive, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
   /readyz:
     get:
+      operationId: getReadyz
+      tags: [Operations]
       summary: Readiness (database reachable and not draining)
+      description: Returns 503 once shutdown has started or when the database ping fails, so load balancers stop routing to this replica.
       security: []
       responses:
         "200": { description: Ready, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
         "503": { description: Draining or database unavailable, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
   /metrics:
     get:
+      operationId: getMetrics
+      tags: [Operations]
       summary: Prometheus metrics
+      description: Prometheus text exposition of the relay_* metrics plus Go runtime and process metrics.
       security: []
       responses:
         "200": { description: Prometheus text exposition, content: { text/plain: { schema: { type: string } } } }
   /v1/endpoints:
     post:
+      operationId: createEndpoint
+      tags: [Endpoints]
       summary: Create an endpoint. The signing secret is returned once.
+      description: |
+        Registers a receiver URL for the calling tenant and returns its `whsec_` signing
+        secret. The secret is stored sealed and never returned again.
       requestBody:
         required: true
         content:
@@ -43,25 +70,33 @@ paths:
         "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Endpoint" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
-        "500": { $ref: "#/components/responses/Error" }
-        "503": { $ref: "#/components/responses/Error" }
-        "429": { $ref: "#/components/responses/Error" }
         "413": { $ref: "#/components/responses/Error" }
         "415": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
   /v1/endpoints/{id}:
     parameters:
       - { $ref: "#/components/parameters/Id" }
     get:
+      operationId: getEndpoint
+      tags: [Endpoints]
       summary: Endpoint state and circuit status
+      description: Returns the endpoint without its secret. Endpoints of other tenants return 404.
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Endpoint" } } } }
         "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
-        "404": { $ref: "#/components/responses/Error" }
-        "429": { $ref: "#/components/responses/Error" }
     patch:
+      operationId: updateEndpoint
+      tags: [Endpoints]
       summary: Enable/disable or rotate the secret
+      description: |
+        Disabling stops future claims for the endpoint. Rotation returns the new secret
+        once; the previous secret keeps signing for 24 hours.
       requestBody:
         required: true
         content:
@@ -74,34 +109,45 @@ paths:
                 disabled: { type: boolean }
                 rotate_secret: { type: boolean, description: Old secret keeps signing for 24h. At most 16 unexpired secrets; further rotation returns 409. }
       responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Endpoint" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
         "413": { $ref: "#/components/responses/Error" }
         "415": { $ref: "#/components/responses/Error" }
-        "400": { $ref: "#/components/responses/Error" }
-        "404": { $ref: "#/components/responses/Error" }
-        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Endpoint" } } } }
-        "401": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
-        "429": { $ref: "#/components/responses/Error" }
   /v1/endpoints/{id}/recover:
     parameters:
       - { $ref: "#/components/parameters/Id" }
     post:
+      operationId: recoverEndpoint
+      tags: [Endpoints]
       summary: Re-queue dead deliveries since a time, re-enable the endpoint and reset its circuit
+      description: |
+        The post-outage button: re-queues this endpoint's dead deliveries that finished
+        at or after `since`, re-enables the endpoint and clears its circuit. Each replay
+        is audited and gets a fresh retry budget.
       parameters:
-        - { name: since, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: since, in: query, required: true, description: RFC3339 timestamp; URL-encode it., schema: { type: string, format: date-time } }
       responses:
-        "400": { $ref: "#/components/responses/Error" }
-        "404": { $ref: "#/components/responses/Error" }
         "202": { description: Re-queued, content: { application/json: { schema: { type: object, required: [requeued], properties: { requeued: { type: integer } } } } } }
+        "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
-        "429": { $ref: "#/components/responses/Error" }
   /v1/messages:
     post:
+      operationId: createMessage
+      tags: [Messages]
       summary: Publish a message; fans out to matching endpoints in one transaction
+      description: |
+        Inserts the message and one queued delivery per matching endpoint in a single
+        transaction. Requests are idempotent per tenant and `Idempotency-Key`.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -114,58 +160,72 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/MessageCreate" }
       responses:
-        "202": { description: Accepted and queued, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } }
         "200": { description: Idempotent replay of an earlier identical request, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } }
+        "202": { description: Accepted and queued, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
-        "500": { $ref: "#/components/responses/Error" }
-        "503": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
-        "429": { $ref: "#/components/responses/Error" }
         "413": { $ref: "#/components/responses/Error" }
         "415": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
   /v1/messages/{id}:
     parameters:
       - { $ref: "#/components/parameters/Id" }
     get:
+      operationId: getMessage
+      tags: [Messages]
       summary: A message with per-endpoint delivery status
+      description: Returns the message and the current state of each of its deliveries. Messages of other tenants return 404.
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } }
         "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
-        "404": { $ref: "#/components/responses/Error" }
-        "429": { $ref: "#/components/responses/Error" }
   /v1/deliveries:
     get:
+      operationId: listDeliveries
+      tags: [Deliveries]
       summary: Inspect tenant deliveries in UUID order with cursor pagination
+      description: |
+        Lists the tenant's deliveries ordered by UUID. Follow `next_cursor` until it is
+        absent. Pages are not a snapshot.
       parameters:
-        - { name: state, in: query, schema: { $ref: "#/components/schemas/DeliveryState" } }
-        - { name: endpoint_id, in: query, schema: { type: string, format: uuid } }
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 100 } }
+        - { name: state, in: query, description: Only deliveries in this state., schema: { $ref: "#/components/schemas/DeliveryState" } }
+        - { name: endpoint_id, in: query, description: Only deliveries to this endpoint., schema: { type: string, format: uuid } }
+        - { name: limit, in: query, description: Page size., schema: { type: integer, minimum: 1, maximum: 100, default: 100 } }
         - { name: cursor, in: query, description: Last delivery UUID from the previous page. No snapshot is retained., schema: { type: string, format: uuid } }
       responses:
-        "404": { $ref: "#/components/responses/Error" }
-        "400": { $ref: "#/components/responses/Error" }
         "200": { description: OK, content: { application/json: { schema: { type: object, required: [data], properties: { next_cursor: { type: string, format: uuid }, data: { type: array, items: { $ref: "#/components/schemas/Delivery" } } } } } } }
+        "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
-        "429": { $ref: "#/components/responses/Error" }
   /v1/deliveries/{id}/retry:
     parameters:
       - { $ref: "#/components/parameters/Id" }
     post:
+      operationId: retryDelivery
+      tags: [Deliveries]
       summary: Move a dead delivery back to queued (same row, audited)
+      description: |
+        Only dead deliveries can be retried (otherwise 409). The row keeps its attempt
+        history and gets a fresh retry budget. The endpoint's disabled flag and circuit
+        are left unchanged.
       responses:
-        "409": { $ref: "#/components/responses/Error" }
-        "400": { $ref: "#/components/responses/Error" }
-        "404": { $ref: "#/components/responses/Error" }
         "202": { description: Re-queued, content: { application/json: { schema: { $ref: "#/components/schemas/Delivery" } } } }
+        "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
-        "429": { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
     apiKey:
@@ -181,6 +241,16 @@ components:
   responses:
     Error:
       description: Error
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RateLimited:
+      description: Per-tenant rate limit exceeded
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying.
+          required: true
+          schema: { type: integer, minimum: 1 }
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
