@@ -97,7 +97,7 @@ jobs:
           docker build -f deploy/Dockerfile.demo -t hookrelay-demo:ci .
           docker run -d --name demo-smoke -p 127.0.0.1:10000:10000 hookrelay-demo:ci
           trap 'docker rm -f demo-smoke >/dev/null' EXIT
-          for attempt in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             test "$(docker inspect -f '{{.State.Running}}' demo-smoke)" = true || exit 1
             if curl --fail --silent http://127.0.0.1:10000/healthz; then
               test "$(docker exec demo-smoke id -un)" = postgres
