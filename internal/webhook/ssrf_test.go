@@ -71,3 +71,23 @@ func TestDialControl(t *testing.T) {
 		t.Errorf("dev mode should allow loopback: %v", err)
 	}
 }
+
+func TestDialControlLoopbackIsExact(t *testing.T) {
+	allow := DialControlLoopback([]netip.AddrPort{
+		netip.MustParseAddrPort("127.0.0.1:9090"),
+		netip.MustParseAddrPort("169.254.169.254:80"), // must be ignored, not permitted
+		netip.MustParseAddrPort("8.8.8.8:443"),
+	})
+	if err := allow("tcp", "127.0.0.1:9090", nil); err != nil {
+		t.Fatalf("exact loopback port: %v", err)
+	}
+	for _, addr := range []string{"127.0.0.1:9091", "127.0.0.2:9090", "[::1]:9090", "8.8.8.8:443", "169.254.169.254:80", "10.0.0.1:80"} {
+		err := allow("tcp", addr, nil)
+		if !errors.Is(err, ErrBlockedAddress) {
+			t.Errorf("control(%s) = %v, want blocked", addr, err)
+		}
+	}
+	if err := DialControlLoopback(nil)("tcp", "127.0.0.1:9090", nil); !errors.Is(err, ErrBlockedAddress) {
+		t.Fatalf("empty allow-list = %v", err)
+	}
+}

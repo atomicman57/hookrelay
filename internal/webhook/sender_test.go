@@ -45,6 +45,40 @@ func TestSenderSignsAndSucceeds(t *testing.T) {
 	}
 }
 
+func TestSenderAllowURLIsLoopbackOnly(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	allowed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/hook" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(allowed.Close)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("sender dialled a URL outside the allow-list")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(other.Close)
+
+	sender := NewSender(Options{AllowURL: allowed.URL + "/hook", Timeout: 2 * time.Second})
+	res := sender.Handle(t.Context(), delivery(allowed.URL+"/hook", key))
+	if res.Outcome != engine.Succeeded || res.StatusCode != http.StatusNoContent {
+		t.Fatalf("allow-listed loopback = %+v", res)
+	}
+	for _, target := range []string{other.URL, allowed.URL + "/admin", "http://169.254.169.254/latest/meta-data", "https://example.com/hook", "http://127.0.0.1:1/hook"} {
+		res = sender.Handle(t.Context(), delivery(target, key))
+		if res.Outcome != engine.Permanent || !errors.Is(res.Err, ErrBlockedAddress) {
+			t.Errorf("target %s = %+v, want permanent blocked", target, res)
+		}
+	}
+	// A non-loopback allow-list must not become a relay, even for its own URL.
+	open := NewSender(Options{AllowURL: "https://example.com/hook", AllowInsecureTargets: true, Timeout: time.Second})
+	res = open.Handle(t.Context(), delivery("https://example.com/hook", key))
+	if res.Outcome != engine.Permanent || !errors.Is(res.Err, ErrBlockedAddress) {
+		t.Fatalf("public allow-list = %+v", res)
+	}
+}
+
 func TestSenderOutcomes(t *testing.T) {
 	tests := []struct {
 		name       string

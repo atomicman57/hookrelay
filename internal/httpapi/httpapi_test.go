@@ -89,6 +89,27 @@ func TestMetricsEndpoint(t *testing.T) {
 	}
 }
 
+func TestDemoLockedRefusesTenantAPI(t *testing.T) {
+	h := NewServer(Deps{DemoLocked: true})
+	for _, r := range routes(Deps{}) {
+		if !r.auth {
+			continue
+		}
+		method, path, _ := strings.Cut(r.pattern, " ")
+		path = strings.ReplaceAll(path, "{id}", uuid.NewString())
+		resp, body := do(t, h, method, path, "some-key", map[string]any{"url": "https://example.com/hook"}, nil)
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "demo_locked") {
+			t.Errorf("%s = %d %s", r.pattern, resp.StatusCode, body)
+		}
+		if strings.Contains(string(body), "example.com") || strings.Contains(string(body), "some-key") {
+			t.Errorf("%s echoed input: %s", r.pattern, body)
+		}
+	}
+	if resp, _ := do(t, h, "GET", "/healthz", "", nil, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("healthz = %d", resp.StatusCode)
+	}
+}
+
 func TestAuthRequired(t *testing.T) {
 	h := NewServer(Deps{})
 	for _, r := range routes(Deps{}) {

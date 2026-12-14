@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -25,6 +26,11 @@ type Options struct {
 	AllowInsecureTargets bool          // allow http:// and private/loopback IPs (local dev only)
 	RetryAfterCap        time.Duration
 	UserAgent            string
+	// AllowURL is the public-demo allow-list. When set, Handle dials that URL
+	// and no other. The host must be a loopback IP; public, private and
+	// metadata destinations are permanent failures. It does not turn on
+	// AllowInsecureTargets. http is accepted only for this exact URL.
+	AllowURL string
 }
 
 // Sender is the engine.Handler for webhook delivery.
@@ -51,7 +57,7 @@ func NewSender(o Options) *Sender {
 	if o.UserAgent == "" {
 		o.UserAgent = "hookrelay"
 	}
-	dialer := &net.Dialer{Timeout: 5 * time.Second, Control: DialControl(o.AllowInsecureTargets)}
+	dialer := &net.Dialer{Timeout: 5 * time.Second, Control: dialControl(o)}
 	transport := &http.Transport{
 		Proxy:                  nil,
 		DialContext:            dialer.DialContext,
@@ -101,7 +107,13 @@ func (s *Sender) Handle(ctx context.Context, d engine.Delivery) engine.Result {
 	if err != nil || u.Hostname() == "" || u.User != nil || len(d.URL) > 2048 || (u.Scheme != "https" && u.Scheme != "http") {
 		return engine.Result{Outcome: engine.Permanent, Err: errors.New("webhook: invalid target URL")}
 	}
-	if u.Scheme == "http" && !s.opts.AllowInsecureTargets {
+	if s.opts.AllowURL != "" {
+		// Exact string match: a different path on the same port is still refused,
+		// before any dial. Non-loopback hosts are refused even if AllowURL names them.
+		if d.URL != s.opts.AllowURL || !loopbackHost(u.Hostname()) {
+			return engine.Result{Outcome: engine.Permanent, Err: ErrBlockedAddress}
+		}
+	} else if u.Scheme == "http" && !s.opts.AllowInsecureTargets {
 		return engine.Result{Outcome: engine.Permanent, Err: ErrInsecureTarget}
 	}
 	body, err := json.Marshal(Body{Type: d.EventType, Timestamp: d.MessageAt.UTC(), Data: d.Payload})
@@ -171,3 +183,13 @@ type sendError struct{ cause error }
 func (e *sendError) Error() string  { return "webhook: request failed" }
 func (e *sendError) Unwrap() error  { return e.cause }
 func safeSendError(err error) error { return &sendError{cause: err} }
+
+// dialControl picks the SSRF policy. AllowURL is a loopback exact-address
+// allow-list and wins over AllowInsecureTargets, so a demo process cannot be
+// widened into an open relay by setting both.
+func dialControl(o Options) func(network, address string, c syscall.RawConn) error {
+	if o.AllowURL != "" {
+		return DialControlLoopback(loopbackAllowlist(o.AllowURL))
+	}
+	return DialControl(o.AllowInsecureTargets)
+}
