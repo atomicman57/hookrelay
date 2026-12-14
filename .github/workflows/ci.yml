@@ -64,6 +64,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+      - name: Cached demo toolchain integrity
+        run: node --test scripts/build-demo.test.mjs
       - name: Spectral lint
         run: npx --yes @stoplight/spectral-cli@6 lint api/openapi.yaml --fail-severity=warn
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -98,6 +100,11 @@ jobs:
           for attempt in $(seq 1 60); do
             test "$(docker inspect -f '{{.State.Running}}' demo-smoke)" = true || exit 1
             if curl --fail --silent http://127.0.0.1:10000/healthz; then
+              test "$(docker exec demo-smoke id -un)" = postgres
+              docker exec demo-smoke sh -c 'test "$(stat -c %u /proc/1)" = "$(id -u postgres)"'
+              test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+                -X POST -H 'Content-Type: application/json' --data '{}' \
+                http://127.0.0.1:10000/v1/endpoints)" = 403
               exit 0
             fi
             sleep 2

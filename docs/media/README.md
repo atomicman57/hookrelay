@@ -21,3 +21,11 @@ operations. Idle pauses are shortened for playback. No paid APIs are involved.
 All GIF frames and both screenshots were inspected before commit. There is no
 browser chrome or desktop content. Both GIFs and screenshots are repository
 assets, so GitHub renders them without an external image host.
+
+The demo builder stores the verified archive hash and extracted Go executable
+hash in `.gotoolchain/go.verified.json`, next to `.gotoolchain/go`. On reuse it
+checks the pinned archive, manifest and executable before running Go. A missing
+or mismatched manifest fails closed; remove the local `.gotoolchain` cache to
+rebuild it. The system Go installation remains a separately trusted input.
+CI's demo image smoke test checks the container user and PID 1 are `postgres`
+and verifies that `POST /v1/endpoints` returns 403 before reporting success.

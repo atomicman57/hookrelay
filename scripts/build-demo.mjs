@@ -1,7 +1,9 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { createReadStream, createWriteStream, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { arch, platform } from 'node:process';
+import { resolve, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 
@@ -30,18 +32,36 @@ function goVersion(bin) {
   return res.stdout.trim().replace(/^go/, '');
 }
 
+async function sha256(file) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+export async function verifyCachedGo(directory, expected) {
+  const manifest = JSON.parse(readFileSync(join(directory, 'go.verified.json'), 'utf8'));
+  if (manifest.version !== required || manifest.archiveSha256 !== expected ||
+      await sha256(join(directory, 'go.tgz')) !== expected ||
+      await sha256(join(directory, 'go/bin/go')) !== manifest.binarySha256) {
+    throw new Error('Cached Go checksum mismatch; refusing to execute');
+  }
+}
+
 async function ensureGo() {
   const local = '.gotoolchain/go/bin/go';
-  if (existsSync(local) && cmpVer(goVersion(local), required) >= 0) return local;
-  const system = goVersion('go');
-  if (system && cmpVer(system, required) >= 0) return 'go';
   const goos = platform === 'linux' ? 'linux' : platform === 'darwin' ? 'darwin' : '';
   const goarch = arch === 'x64' ? 'amd64' : arch === 'arm64' ? 'arm64' : '';
-  if (!goos || !goarch) {
-    throw new Error(`cannot download Go for ${platform}/${arch}`);
-  }
   const expected = checksums[`${goos}-${goarch}`];
-  if (!expected) throw new Error('no pinned checksum for this platform');
+  if (existsSync(local)) {
+    if (!expected) throw new Error('no pinned checksum for this platform');
+    // Verify before executing even `go env`: a cached binary is executable code.
+    await verifyCachedGo('.gotoolchain', expected);
+    if (goVersion(local) !== required) throw new Error('Cached Go version mismatch');
+    return local;
+  }
+  const system = goVersion('go');
+  if (system && cmpVer(system, required) >= 0) return 'go';
+  if (!expected) throw new Error(`cannot download Go for ${platform}/${arch}`);
   const url = `https://go.dev/dl/go${required}.${goos}-${goarch}.tar.gz`;
   console.log(`downloading Go ${required}`);
   const res = await fetch(url);
@@ -51,9 +71,7 @@ async function ensureGo() {
   mkdirSync('.gotoolchain', { recursive: true });
   const tar = '.gotoolchain/go.tgz';
   await pipeline(Readable.fromWeb(res.body), createWriteStream(tar));
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(tar)) hash.update(chunk);
-  if (hash.digest('hex') !== expected) {
+  if (await sha256(tar) !== expected) {
     rmSync(tar, { force: true });
     throw new Error('Go archive SHA-256 mismatch; refusing to extract');
   }
@@ -61,12 +79,18 @@ async function ensureGo() {
   if (!existsSync(local)) {
     throw new Error('Go toolchain did not unpack');
   }
+  writeFileSync('.gotoolchain/go.verified.json', JSON.stringify({
+    version: required, archiveSha256: expected, binarySha256: await sha256(local),
+  }) + '\n', { mode: 0o600 });
   return local;
 }
 
-const go = await ensureGo();
-mkdirSync('bin', { recursive: true });
-execFileSync(go, ['build', '-trimpath', '-ldflags', '-s -w -X main.version=demo', '-o', 'bin/relay', './cmd/relay'], {
-  stdio: 'inherit',
-  env: { ...process.env, CGO_ENABLED: '0', GOTOOLCHAIN: 'local' },
-});
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  const go = await ensureGo();
+  mkdirSync('bin', { recursive: true });
+  execFileSync(go, ['build', '-trimpath', '-ldflags', '-s -w -X main.version=demo', '-o', 'bin/relay', './cmd/relay'], {
+    stdio: 'inherit',
+    env: { ...process.env, CGO_ENABLED: '0', GOTOOLCHAIN: 'local' },
+  });
+
+}
