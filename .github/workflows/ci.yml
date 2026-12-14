@@ -90,6 +90,19 @@ jobs:
           build-args: VERSION=${{ github.sha }}
       - name: Smoke --version
         run: docker run --rm hookrelay:ci --version
+      - name: Build and smoke-start demo image
+        run: |
+          docker build -f deploy/Dockerfile.demo -t hookrelay-demo:ci .
+          docker run -d --name demo-smoke -p 127.0.0.1:10000:10000 hookrelay-demo:ci
+          trap 'docker rm -f demo-smoke >/dev/null' EXIT
+          for attempt in $(seq 1 60); do
+            test "$(docker inspect -f '{{.State.Running}}' demo-smoke)" = true || exit 1
+            if curl --fail --silent http://127.0.0.1:10000/healthz; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
       - name: Trivy image scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

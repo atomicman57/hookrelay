@@ -16,7 +16,7 @@ Captured on 2026-12-14 from source `a14b0c086167079648b30ee3d21be84fd8fc5fd4`.
 
 Terminal capture: `asciinema rec --window-size 94x27` (asciicast v2), rendered
 with `agg --font-size 14 --theme github-dark --fps-cap 8 --idle-time-limit 2`.
-Build output and key creation output are suppressed; cyan lines label the actual
+Build output and key creation output are suppressed; blue lines label the actual
 operations. Idle pauses are shortened for playback. No paid APIs are involved.
 All GIF frames and both screenshots were inspected before commit. There is no
 browser chrome or desktop content. Both GIFs and screenshots are repository
