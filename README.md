@@ -7,14 +7,25 @@ delivers each message to each matching endpoint with
 `Retry-After` handling, a per-endpoint circuit breaker, SSRF-safe sending and a dead state
 you can replay.
 
+![Local HookRelay quickstart showing a signed delivery, HTTP 500 failure and successful retry](docs/media/quickstart.gif)
+
+The local Compose recording hides credentials and generated resource IDs.
+
 ## Live demo
 
 [https://hookrelay-6kqr.onrender.com](https://hookrelay-6kqr.onrender.com) is a public sandbox that delivers only to a built-in receiver. The free instance may take about a minute to wake up.
 
 The engine and tenant API are implemented. Database tests exercise leases, fencing,
 replay budgets and shutdown. `make e2e` and `make chaos` run isolated local Compose
-stacks with signed HTTP delivery. The public sandbox runs on Render’s free tier;
+stacks with signed HTTP delivery. The public sandbox runs on Render's free tier;
 the AWS Terraform has not been applied.
+
+![Public sandbox form restricted to its built-in receiver](docs/media/sandbox.png)
+
+![Built-in receiver reporting a verified signature and an HTTP 200 delivery attempt](docs/media/signed-delivery.png)
+
+Generated event IDs and signed headers are masked in the delivery screenshot.
+[Capture notes](docs/media/README.md).
 
 ## Why does this exist when River and Svix do?
 
@@ -65,7 +76,8 @@ enough to read in an afternoon. **If you need this in production tomorrow, use R
 | Benchmarks (`make bench`) | Load generator + scenario runner; measured on one laptop against a real Postgres, raw results committed. See [Benchmarks](#benchmarks) | `bench/`, `scripts/bench.sh`, `bench/results/` |
 
 What has **not** happened: `terraform plan` and `terraform apply` have never been run, so
-no AWS resources exist. Nothing has been deployed beyond the throwaway kind cluster in CI.
+no AWS resources have been created by this Terraform. The public sandbox runs on Render's
+free tier; Kubernetes has only been deployed to a throwaway kind cluster in CI.
 The release workflow has been run by the `v0.1.0` tag:
 [`v0.1.0`](https://github.com/atomicman57/hookrelay/releases/tag/v0.1.0) is published, with the
 multi-arch (linux/amd64 and linux/arm64) image `ghcr.io/atomicman57/hookrelay:0.1.0` on GHCR.
@@ -229,7 +241,6 @@ per endpoint.
   buys no HOT updates (ADR-0005).
 - **Bind secret ciphertexts to their endpoint with AAD.** Also split
   `RELAY_ALLOW_INSECURE_TARGETS` into separate HTTP and private-network flags.
-- **The demo GIF and trace screenshot** for this README. They are not recorded yet.
 
 ## What would change my mind
 
