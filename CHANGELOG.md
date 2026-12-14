@@ -18,6 +18,9 @@ this file into the GitHub Release notes.
   retention are capped. `RELAY_ALLOW_INSECURE_TARGETS` cannot be combined with
   this mode. `npm start` runs it and accepts `DATABASE_URL` when
   `RELAY_DATABASE_URL` is unset.
+- `deploy/Dockerfile.demo` runs that sandbox with an ephemeral Postgres bound
+  to `127.0.0.1` in the same container, so a small host does not need a managed
+  database. The production image (`deploy/Dockerfile`) is unchanged.
 
 ## [0.2.0] - 2026-12-12
 
