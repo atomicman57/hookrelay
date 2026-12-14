@@ -22,10 +22,15 @@ All GIF frames and both screenshots were inspected before commit. There is no
 browser chrome or desktop content. Both GIFs and screenshots are repository
 assets, so GitHub renders them without an external image host.
 
-The demo builder stores the verified archive hash and extracted Go executable
-hash in `.gotoolchain/go.verified.json`, next to `.gotoolchain/go`. On reuse it
-checks the pinned archive, manifest and executable before running Go. A missing
-or mismatched manifest fails closed; remove the local `.gotoolchain` cache to
-rebuild it. The system Go installation remains a separately trusted input.
+The demo builder prefers system Go 1.27.5 or newer (a separately trusted input).
+Otherwise it snapshots `.gotoolchain/go.tgz` into a private temporary directory,
+verifies the pinned archive SHA-256, and extracts the entire toolchain there on
+every build. The old extracted cache and manifest are discarded, so changing a
+cached binary, compiler, source file or manifest cannot authorize code. Legacy
+caches need no manifest; missing or corrupt archives trigger a verified download.
+The private extraction remains alive through the build and is then removed.
+This prevents cache changes between verification and execution from changing the
+build inputs; it does not defend against a process that already controls this
+user's private temporary files or the trusted system installation.
 CI's demo image smoke test checks the container user and PID 1 are `postgres`
-and verifies that `POST /v1/endpoints` returns 403 before reporting success.
+and verifies that `POST /v1/endpoints` returns 403 with `demo_locked` in its body.

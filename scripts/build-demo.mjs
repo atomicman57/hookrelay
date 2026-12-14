@@ -1,7 +1,8 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { arch, platform } from 'node:process';
+import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
@@ -27,7 +28,7 @@ function cmpVer(a, b) {
 }
 
 function goVersion(bin) {
-  const res = spawnSync(bin, ['env', 'GOVERSION'], { encoding: 'utf8' });
+  const res = spawnSync(bin, ['env', 'GOVERSION'], { encoding: 'utf8', env: { ...process.env, GOTOOLCHAIN: 'local' } });
   if (res.status !== 0) return '';
   return res.stdout.trim().replace(/^go/, '');
 }
@@ -38,59 +39,74 @@ async function sha256(file) {
   return hash.digest('hex');
 }
 
-export async function verifyCachedGo(directory, expected) {
-  const manifest = JSON.parse(readFileSync(join(directory, 'go.verified.json'), 'utf8'));
-  if (manifest.version !== required || manifest.archiveSha256 !== expected ||
-      await sha256(join(directory, 'go.tgz')) !== expected ||
-      await sha256(join(directory, 'go/bin/go')) !== manifest.binarySha256) {
-    throw new Error('Cached Go checksum mismatch; refusing to execute');
+/** Never trust the writable extracted cache or its old self-authored manifest.
+ * Snapshot the archive into a private random directory BEFORE hashing, then
+ * extract and execute only that snapshot. Cache edits after verification cannot
+ * change the source, compiler tools, or executable used by this build.
+ */
+export async function prepareCachedGo(directory, expected) {
+  rmSync(join(directory, 'go'), { recursive: true, force: true });
+  rmSync(join(directory, 'go.verified.json'), { force: true });
+  const fresh = mkdtempSync(join(tmpdir(), 'hookrelay-go-'));
+  const cleanup = () => rmSync(fresh, { recursive: true, force: true });
+  try {
+    const archive = join(fresh, 'go.tgz');
+    copyFileSync(join(directory, 'go.tgz'), archive);
+    if (await sha256(archive) !== expected)
+      throw new Error('Go archive SHA-256 mismatch; refusing to extract');
+    execFileSync('tar', ['-C', fresh, '-xzf', archive], { stdio: 'inherit' });
+    const binary = join(fresh, 'go/bin/go');
+    if (!existsSync(binary)) throw new Error('Go toolchain did not unpack');
+    return { binary, cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
   }
 }
 
 async function ensureGo() {
-  const local = '.gotoolchain/go/bin/go';
+  // A suitable system installation is preferred and never triggers a download.
+  const system = goVersion('go');
+  if (system && cmpVer(system, required) >= 0)
+    return { binary: 'go', cleanup() {} };
   const goos = platform === 'linux' ? 'linux' : platform === 'darwin' ? 'darwin' : '';
   const goarch = arch === 'x64' ? 'amd64' : arch === 'arm64' ? 'arm64' : '';
   const expected = checksums[`${goos}-${goarch}`];
-  if (existsSync(local)) {
-    if (!expected) throw new Error('no pinned checksum for this platform');
-    // Verify before executing even `go env`: a cached binary is executable code.
-    await verifyCachedGo('.gotoolchain', expected);
-    if (goVersion(local) !== required) throw new Error('Cached Go version mismatch');
-    return local;
-  }
-  const system = goVersion('go');
-  if (system && cmpVer(system, required) >= 0) return 'go';
   if (!expected) throw new Error(`cannot download Go for ${platform}/${arch}`);
+  const directory = '.gotoolchain';
+  try {
+    return await prepareCachedGo(directory, expected);
+  } catch {
+    // #19 caches may lack a manifest/archive, or have corrupt cached contents.
+    // No extracted code was executed. Rebuild from a pinned download below.
+    rmSync(join(directory, 'go.tgz'), { force: true });
+  }
   const url = `https://go.dev/dl/go${required}.${goos}-${goarch}.tar.gz`;
   console.log(`downloading Go ${required}`);
   const res = await fetch(url);
-  if (!res.ok || !res.body) {
+  if (!res.ok || !res.body)
     throw new Error(`download ${url} failed: HTTP ${res.status}`);
-  }
-  mkdirSync('.gotoolchain', { recursive: true });
-  const tar = '.gotoolchain/go.tgz';
+  mkdirSync(directory, { recursive: true });
+  const tar = join(directory, 'go.tgz');
   await pipeline(Readable.fromWeb(res.body), createWriteStream(tar));
-  if (await sha256(tar) !== expected) {
+  try {
+    return await prepareCachedGo(directory, expected);
+  } catch (error) {
     rmSync(tar, { force: true });
-    throw new Error('Go archive SHA-256 mismatch; refusing to extract');
+    throw error;
   }
-  execFileSync('tar', ['-C', '.gotoolchain', '-xzf', tar], { stdio: 'inherit' });
-  if (!existsSync(local)) {
-    throw new Error('Go toolchain did not unpack');
-  }
-  writeFileSync('.gotoolchain/go.verified.json', JSON.stringify({
-    version: required, archiveSha256: expected, binarySha256: await sha256(local),
-  }) + '\n', { mode: 0o600 });
-  return local;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
-  const go = await ensureGo();
-  mkdirSync('bin', { recursive: true });
-  execFileSync(go, ['build', '-trimpath', '-ldflags', '-s -w -X main.version=demo', '-o', 'bin/relay', './cmd/relay'], {
-    stdio: 'inherit',
-    env: { ...process.env, CGO_ENABLED: '0', GOTOOLCHAIN: 'local' },
-  });
-
+  const toolchain = await ensureGo();
+  try {
+    mkdirSync('bin', { recursive: true });
+    execFileSync(toolchain.binary, ['build', '-trimpath', '-ldflags', '-s -w -X main.version=demo', '-o', 'bin/relay', './cmd/relay'], {
+      stdio: 'inherit',
+      env: { ...process.env, CGO_ENABLED: '0', GOTOOLCHAIN: 'local',
+        ...(toolchain.binary === 'go' ? {} : { GOROOT: resolve(toolchain.binary, '../..') }) },
+    });
+  } finally {
+    toolchain.cleanup();
+  }
 }

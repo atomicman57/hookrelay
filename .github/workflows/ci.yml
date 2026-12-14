@@ -102,9 +102,10 @@ jobs:
             if curl --fail --silent http://127.0.0.1:10000/healthz; then
               test "$(docker exec demo-smoke id -un)" = postgres
               docker exec demo-smoke sh -c 'test "$(stat -c %u /proc/1)" = "$(id -u postgres)"'
-              test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+              test "$(curl --silent --output /tmp/demo-locked.json --write-out '%{http_code}' \
                 -X POST -H 'Content-Type: application/json' --data '{}' \
                 http://127.0.0.1:10000/v1/endpoints)" = 403
+              grep -q '"code":"demo_locked"' /tmp/demo-locked.json
               exit 0
             fi
             sleep 2
