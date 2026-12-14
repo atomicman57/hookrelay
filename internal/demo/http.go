@@ -320,8 +320,12 @@ func (rt *Runtime) postEvent(w http.ResponseWriter, r *http.Request) {
 	sum.Write(compact.Bytes())
 	res, err := rt.store.Publish(ctx, store.PublishInput{
 		TenantID: rt.tenantID, EventType: in.EventType, Payload: compact.Bytes(),
-		IdempotencyKey: idem, RequestHash: sum.Sum(nil), Notify: rt.notify,
+		IdempotencyKey: idem, RequestHash: sum.Sum(nil), Notify: rt.notify, MaxMessages: maxDemoMessages,
 	})
+	if errors.Is(err, store.ErrMessageLimit) {
+		writeDemoError(w, http.StatusTooManyRequests, "demo_full", "the sandbox is full; try again shortly")
+		return
+	}
 	if err != nil {
 		rt.log.ErrorContext(ctx, "demo publish", "err", err)
 		writeDemoError(w, http.StatusInternalServerError, "internal", "could not publish")

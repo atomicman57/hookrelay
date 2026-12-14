@@ -85,7 +85,7 @@ func Load(lookup LookupFunc) (Config, error) {
 	host, _ := os.Hostname()
 	p := parser{get: get}
 	c := Config{
-		DatabaseURL:            cmp.Or(get("RELAY_DATABASE_URL"), get("DATABASE_URL_UNPOOLED"), get("DATABASE_URL")),
+		DatabaseURL:            get("RELAY_DATABASE_URL"),
 		HTTPAddr:               cmp.Or(get("RELAY_HTTP_ADDR"), ":8080"),
 		Roles:                  cmp.Or(get("RELAY_ROLES"), "api,worker"),
 		WorkerID:               cmp.Or(get("RELAY_WORKER_ID"), fmt.Sprintf("%s-%d", cmp.Or(host, "relay"), os.Getpid())),
@@ -109,6 +109,9 @@ func Load(lookup LookupFunc) (Config, error) {
 		RateLimitRPS:           p.float("RELAY_RATE_LIMIT_RPS", 50),
 		RateLimitBurst:         p.int("RELAY_RATE_LIMIT_BURST", 100),
 		OTLPEndpoint:           get("OTEL_EXPORTER_OTLP_ENDPOINT"),
+	}
+	if c.Demo && c.DatabaseURL == "" {
+		c.DatabaseURL = cmp.Or(get("DATABASE_URL_UNPOOLED"), get("DATABASE_URL"))
 	}
 	errs := p.errs
 	if c.DatabaseURL == "" {

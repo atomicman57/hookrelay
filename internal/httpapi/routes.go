@@ -39,6 +39,9 @@ func addRoutes(mux *http.ServeMux, d Deps) {
 		if r.auth && d.OpsOnly {
 			continue
 		}
+		if d.DemoLocked && r.pattern == "GET /metrics" {
+			continue
+		}
 		h := r.handler
 		if r.auth && d.DemoLocked {
 			// Before authentication, so a leaked or guessed key still cannot

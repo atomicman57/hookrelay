@@ -21,6 +21,7 @@ var (
 
 const (
 	maxReceipts   = 256
+	maxSeen       = maxDemoMessages
 	maxHookBody   = 64 << 10
 	maxDelay      = 2 * time.Second
 	maxRetryAfter = 10
@@ -54,7 +55,7 @@ type receiver struct {
 	mu       sync.Mutex
 	mode     recvMode
 	keys     [][]byte
-	seen     map[string]int
+	seen     map[string]struct{}
 	stats    receiverStats
 	receipts []Receipt
 	log      *slog.Logger
@@ -68,7 +69,7 @@ func newReceiver(log *slog.Logger) *receiver {
 	}
 	return &receiver{
 		mode: recvMode{name: "ok"},
-		seen: map[string]int{},
+		seen: map[string]struct{}{},
 		log:  log,
 		now:  time.Now,
 		sleep: func(d time.Duration, done <-chan struct{}) {
@@ -163,7 +164,15 @@ func (rc *receiver) hook(w http.ResponseWriter, r *http.Request) {
 	if !verified {
 		rc.stats.Rejected++
 	} else {
-		rc.seen[r.Header.Get(webhook.HeaderID)]++
+		id := r.Header.Get(webhook.HeaderID)
+		if _, exists := rc.seen[id]; !exists && len(rc.seen) >= maxSeen {
+			// Unique is a bounded recent-ID estimate, not a lifetime counter.
+			for old := range rc.seen {
+				delete(rc.seen, old)
+				break
+			}
+		}
+		rc.seen[id] = struct{}{}
 	}
 	rc.mu.Unlock()
 

@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -255,4 +258,160 @@ func waitEvent(t *testing.T, h http.Handler, id uuid.UUID, done func(eventBody) 
 	}
 	t.Fatalf("timed out waiting for event: %s", raw)
 	return last
+}
+
+func TestReceiverSeenCap(t *testing.T) {
+	rc := newReceiver(nil)
+	key := bytes.Repeat([]byte{3}, 24)
+	rc.setKey(key)
+	for i := 0; i < maxSeen+10; i++ {
+		id := strconv.Itoa(i)
+		ts := time.Now()
+		req := httptest.NewRequestWithContext(t.Context(), "POST", "/hook", strings.NewReader("{}"))
+		req.Header.Set(webhook.HeaderID, id)
+		req.Header.Set(webhook.HeaderTimestamp, strconv.FormatInt(ts.Unix(), 10))
+		req.Header.Set(webhook.HeaderSignature, webhook.Sign(key, id, ts, []byte("{}")))
+		rec := httptest.NewRecorder()
+		rc.routes().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("receiver: %d", rec.Code)
+		}
+	}
+	stats, receipts := rc.snapshot()
+	if stats.Unique != maxSeen || len(receipts) != maxReceipts {
+		t.Fatalf("bounds: %+v, receipts=%d", stats, len(receipts))
+	}
+}
+
+func TestDemoBodyLimitAndMetrics(t *testing.T) {
+	rt := &Runtime{log: slog.New(slog.DiscardHandler)}
+	h := rt.Wrap(httpapi.NewServer(httpapi.Deps{DemoLocked: true}))
+	for _, body := range []string{strings.Repeat(" ", maxDemoBody+1), `{"event_type":"test","payload":{"value":"` + strings.Repeat("x", maxDemoBody) + `"}}`} {
+		rec := request(t, http.HandlerFunc(rt.postEvent), "POST", "/demo/events", body)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized body: %d", rec.Code)
+		}
+	}
+	if rec := request(t, h, "GET", "/metrics", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("demo metrics: %d", rec.Code)
+	}
+}
+
+func TestPersistentKeyRestartRefreshesEndpoint(t *testing.T) {
+	s := store.New(testutil.NewPool(t))
+	sealer, err := store.NewSealer(bytes.Repeat([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := Start(t.Context(), Options{Store: s, Sealer: sealer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = first.Close(t.Context()) }()
+	// Keep the first port bound so the restart must choose another one.
+	if _, err := s.Pool.Exec(t.Context(), `UPDATE endpoints SET disabled_at=now(), consecutive_failures=5, circuit_open_until=now()+interval '1 hour' WHERE id=$1`, first.endpointID); err != nil {
+		t.Fatal(err)
+	}
+	second, err := Start(t.Context(), Options{Store: s, Sealer: sealer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = second.Close(t.Context()) }()
+	if first.endpointID != second.endpointID || first.tenantID != second.tenantID || first.targetURL == second.targetURL {
+		t.Fatal("restart did not reuse identity and refresh target")
+	}
+	var target string
+	var secrets [][]byte
+	var healthy bool
+	if err := s.Pool.QueryRow(t.Context(), `SELECT url, secrets, disabled_at IS NULL AND consecutive_failures=0 AND circuit_open_until IS NULL FROM endpoints WHERE id=$1`, first.endpointID).Scan(&target, &secrets, &healthy); err != nil {
+		t.Fatal(err)
+	}
+	if !healthy || target != second.targetURL || len(secrets) != 1 {
+		t.Fatal("stale endpoint after restart")
+	}
+	key, err := sealer.Open(secrets[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Now()
+	req := httptest.NewRequestWithContext(t.Context(), "POST", "/hook", strings.NewReader("{}"))
+	req.Header.Set(webhook.HeaderID, "restart")
+	req.Header.Set(webhook.HeaderTimestamp, strconv.FormatInt(ts.Unix(), 10))
+	req.Header.Set(webhook.HeaderSignature, webhook.Sign(key, "restart", ts, []byte("{}")))
+	rec := httptest.NewRecorder()
+	second.rc.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("persisted signing key not accepted: %d", rec.Code)
+	}
+}
+
+func TestMessageCapIsAtomic(t *testing.T) {
+	s := store.New(testutil.NewPool(t))
+	var tenantID uuid.UUID
+	if err := s.Pool.QueryRow(t.Context(), `INSERT INTO tenants(name, api_key_hash) VALUES ('cap-test', $1) RETURNING id`, bytes.Repeat([]byte{8}, 32)).Scan(&tenantID); err != nil {
+		t.Fatal(err)
+	}
+	const cap = 2
+	results := make(chan error, 12)
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := s.Publish(t.Context(), store.PublishInput{TenantID: tenantID, EventType: "test", Payload: []byte("{}"), IdempotencyKey: uuid.NewString(), RequestHash: bytes.Repeat([]byte{1}, 32), MaxMessages: cap})
+			results <- err
+		}()
+	}
+	wg.Wait()
+	close(results)
+	accepted := 0
+	for err := range results {
+		if err == nil {
+			accepted++
+		} else if !errors.Is(err, store.ErrMessageLimit) {
+			t.Fatal(err)
+		}
+	}
+	var count int
+	if err := s.Pool.QueryRow(t.Context(), `SELECT count(*) FROM messages WHERE tenant_id=$1`, tenantID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != cap || accepted != cap {
+		t.Fatalf("cap violated: count=%d accepted=%d", count, accepted)
+	}
+}
+
+func TestSandboxFullThenTrimsFinished(t *testing.T) {
+	s := store.New(testutil.NewPool(t))
+	sealer, err := store.NewSealer(bytes.Repeat([]byte{6}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := Start(t.Context(), Options{Store: s, Sealer: sealer, WriteRate: rate.Inf, WriteBurst: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rt.Close(t.Context()) }()
+	if _, err := s.Pool.Exec(t.Context(), `INSERT INTO messages(tenant_id,event_type,payload,idempotency_key,request_hash) SELECT $1,'test','{}',n::text,$2 FROM generate_series(1,$3) AS n`, rt.tenantID, bytes.Repeat([]byte{1}, 32), maxDemoMessages); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Pool.Exec(t.Context(), `INSERT INTO deliveries(message_id,endpoint_id) SELECT id,$1 FROM messages WHERE tenant_id=$2`, rt.endpointID, rt.tenantID); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"event_type":"test","payload":{}}`
+	if rec := request(t, rt.Wrap(http.NotFoundHandler()), "POST", "/demo/events", body); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("full sandbox: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := s.Pool.Exec(t.Context(), `UPDATE deliveries SET state='succeeded',finished_at=now() WHERE endpoint_id=$1`, rt.endpointID); err != nil {
+		t.Fatal(err)
+	}
+	// The inclusive 8 KiB boundary must still accept a valid JSON request.
+	body = strings.Repeat(" ", maxDemoBody-len(body)) + body
+	if rec := request(t, rt.Wrap(http.NotFoundHandler()), "POST", "/demo/events", body); rec.Code != http.StatusAccepted {
+		t.Fatalf("trimmed sandbox: %d %s", rec.Code, rec.Body.String())
+	}
+	n, err := rt.messageCount(t.Context())
+	if err != nil || n != maxDemoMessages-99 {
+		t.Fatalf("trimmed count: %d (%v)", n, err)
+	}
 }

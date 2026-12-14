@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/atomicman57/hookrelay/internal/store/db"
@@ -18,6 +19,9 @@ var ErrIdempotencyConflict = errors.New("idempotency key reused with a different
 // ErrInvalidPayload means Postgres cannot represent the submitted JSON data.
 var ErrInvalidPayload = errors.New("store: payload is not representable in Postgres JSON")
 
+// ErrMessageLimit means a capped tenant has no room for a new message.
+var ErrMessageLimit = errors.New("store: message limit reached")
+
 // PublishInput is one POST /v1/messages.
 type PublishInput struct {
 	TenantID       uuid.UUID
@@ -26,6 +30,7 @@ type PublishInput struct {
 	IdempotencyKey string
 	RequestHash    []byte // sha256 of the canonical request
 	TraceContext   []byte // optional JSON carrier, stored on each delivery
+	MaxMessages    int    // optional tenant cap; 0 is unlimited
 	Notify         bool   // send pg_notify('relay','') inside the tx
 }
 
@@ -41,7 +46,14 @@ type PublishResult struct {
 // NOTIFY, all in ONE transaction. NOTIFY is only delivered if the tx commits.
 func (s *Store) Publish(ctx context.Context, in PublishInput) (PublishResult, error) {
 	var res PublishResult
-	err := s.Tx(ctx, func(q *db.Queries) error {
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		q := s.Q.WithTx(tx)
+		if in.MaxMessages > 0 {
+			// Serialize capped publishers across processes before taking the count snapshot.
+			if _, err := tx.Exec(ctx, `SELECT id FROM tenants WHERE id = $1 FOR UPDATE`, in.TenantID); err != nil {
+				return err
+			}
+		}
 		msg, err := q.InsertMessage(ctx, db.InsertMessageParams{
 			TenantID: in.TenantID, EventType: in.EventType, Payload: in.Payload,
 			IdempotencyKey: in.IdempotencyKey, RequestHash: in.RequestHash,
@@ -68,6 +80,15 @@ func (s *Store) Publish(ctx context.Context, in PublishInput) (PublishResult, er
 				}
 			}
 			return fmt.Errorf("insert message: %w", err)
+		}
+		if in.MaxMessages > 0 {
+			var count int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM messages WHERE tenant_id = $1`, in.TenantID).Scan(&count); err != nil {
+				return err
+			}
+			if count > in.MaxMessages {
+				return ErrMessageLimit
+			}
 		}
 		n, err := q.FanOutDeliveries(ctx, db.FanOutDeliveriesParams{
 			MessageID: msg.ID, TraceContext: in.TraceContext, TenantID: in.TenantID, EventType: in.EventType,

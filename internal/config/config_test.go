@@ -190,3 +190,18 @@ func TestRejectNonFiniteRateAndInvalidRoles(t *testing.T) {
 		}
 	}
 }
+
+func TestDemoTypoAndDatabaseFallback(t *testing.T) {
+	if _, err := Load(env(map[string]string{"RELAY_DATABASE_URL": "postgres://db", "RELAY_DEMO": "onn"})); err == nil {
+		t.Fatal("demo typo accepted")
+	}
+	for _, key := range []string{"DATABASE_URL", "DATABASE_URL_UNPOOLED"} {
+		if _, err := Load(env(map[string]string{key: "postgres://db"})); err == nil {
+			t.Fatal("non-demo accepted fallback")
+		}
+		c, err := Load(env(map[string]string{key: "postgres://db", "RELAY_DEMO": "on"}))
+		if err != nil || c.DatabaseURL != "postgres://db" {
+			t.Fatalf("demo fallback: %v", err)
+		}
+	}
+}

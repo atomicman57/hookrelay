@@ -13,7 +13,8 @@ you can replay.
 
 The engine and tenant API are implemented. Database tests exercise leases, fencing,
 replay budgets and shutdown. `make e2e` and `make chaos` run isolated local Compose
-stacks with signed HTTP delivery. Nothing has been deployed to a cloud account.
+stacks with signed HTTP delivery. The public sandbox runs on Render’s free tier;
+the AWS Terraform has not been applied.
 
 ## Why does this exist when River and Svix do?
 
@@ -125,8 +126,14 @@ Rate, body size (8 KiB on the sandbox page), retry delay, concurrency and
 retention are capped. The page states the limits the process is actually using.
 Signing secrets are generated in the process and are not shown. With
 `RELAY_SECRETS_KEY` unset, the sealing key is random and lives only in memory;
-the sandbox endpoint is resealed on startup. `DATABASE_URL` (or
+the sandbox endpoint is resealed on startup. In demo mode only, `DATABASE_URL` (or
 `DATABASE_URL_UNPOOLED`) is used when `RELAY_DATABASE_URL` is unset.
+
+The sandbox rate limiter uses the socket peer address and ignores forwarded headers.
+Behind Render’s proxy, visitors share one per-address bucket as well as the global
+limit. Receiver unique-ID statistics retain at most 2,000 recent IDs (arbitrary
+eviction); receipt history retains 256 requests. These are not lifetime counters.
+Demo mode returns 404 for `/metrics`; ordinary private deployments retain it.
 
 `npm start` forces this mode. `relay serve` without `RELAY_DEMO` is unchanged.
 

@@ -3,6 +3,7 @@
 # The password is generated here and is not printed. Data is discarded when
 # the container exits (fsync is off on purpose).
 set -eu
+umask 077
 
 if [ -n "${PORT:-}" ]; then
 	RELAY_HTTP_ADDR="0.0.0.0:${PORT}"
@@ -17,14 +18,13 @@ PGDATA="${PGDATA:-/var/lib/postgresql/data}"
 pw=$(tr -dc 'a-f0-9' </dev/urandom | head -c 32)
 export RELAY_DATABASE_URL="postgres://hookrelay:${pw}@127.0.0.1:5432/hookrelay?sslmode=disable"
 
-install -d -o postgres -g postgres "$PGDATA"
+mkdir -p "$PGDATA"
 find "$PGDATA" -mindepth 1 -delete
 printf '%s' "$pw" >/tmp/pgpw
 unset pw
-chown postgres:postgres /tmp/pgpw
 chmod 600 /tmp/pgpw
 
-gosu postgres initdb \
+initdb \
 	--pgdata="$PGDATA" \
 	--username=hookrelay \
 	--pwfile=/tmp/pgpw \
@@ -54,16 +54,15 @@ synchronous_commit = off
 full_page_writes = off
 unix_socket_directories = '/tmp'
 EOF
-chown postgres:postgres "$PGDATA/pg_hba.conf" "$PGDATA/postgresql.conf"
 
-gosu postgres pg_ctl -D "$PGDATA" -w start
+pg_ctl -D "$PGDATA" -w start
 
 # initdb creates the postgres database, not one named after the superuser.
-gosu postgres psql -h /tmp -U hookrelay -d postgres -v ON_ERROR_STOP=1 \
+psql -h /tmp -U hookrelay -d postgres -v ON_ERROR_STOP=1 \
 	-c "CREATE DATABASE hookrelay OWNER hookrelay"
 
 psqlq() {
-	gosu postgres psql -h /tmp -U hookrelay -d hookrelay -tAc "$1" | tr -d '[:space:]'
+	psql -h /tmp -U hookrelay -d hookrelay -tAc "$1" | tr -d '[:space:]'
 }
 listen=$(psqlq 'SHOW listen_addresses')
 buffers=$(psqlq 'SHOW shared_buffers')
@@ -84,4 +83,4 @@ if public_bind /proc/net/tcp || { [ -f /proc/net/tcp6 ] && public_bind /proc/net
 fi
 
 echo "demo: postgres ready on 127.0.0.1:5432; relay on ${RELAY_HTTP_ADDR}"
-exec gosu postgres /usr/local/bin/relay serve
+exec /usr/local/bin/relay serve
