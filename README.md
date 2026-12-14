@@ -7,6 +7,10 @@ delivers each message to each matching endpoint with
 `Retry-After` handling, a per-endpoint circuit breaker, SSRF-safe sending and a dead state
 you can replay.
 
+## Live demo
+
+[https://hookrelay-6kqr.onrender.com](https://hookrelay-6kqr.onrender.com) is a public sandbox that delivers only to a built-in receiver. The free instance may take about a minute to wake up.
+
 The engine and tenant API are implemented. Database tests exercise leases, fencing,
 replay budgets and shutdown. `make e2e` and `make chaos` run isolated local Compose
 stacks with signed HTTP delivery. Nothing has been deployed to a cloud account.
