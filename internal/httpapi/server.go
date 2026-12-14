@@ -29,6 +29,7 @@ type Deps struct {
 	RateBurst            int
 	NewKey               func() ([]byte, error) // endpoint signing key generator
 	OpsOnly              bool                   // worker-only process: serve /healthz /readyz /metrics only
+	DemoLocked           bool                   // public sandbox: refuse the tenant API entirely
 }
 
 // NewServer builds the handler tree.

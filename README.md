@@ -56,6 +56,7 @@ enough to read in an afternoon. **If you need this in production tomorrow, use R
 | Terraform (ECS Fargate, RDS, Secrets Manager, ALB) | Checked in CI (`fmt`, `init -backend=false`, `validate`, `tflint` with the AWS ruleset, `trivy config`); **never planned or applied** | `infra/terraform` |
 | Kubernetes (Kustomize base + kind overlay) | Deployed to a throwaway kind cluster in CI on every PR: delivery smoke test and worker pod-kill with lease recovery, restricted Pod Security, NetworkPolicy. Never run on a real cluster | `deploy/k8s`, `scripts/kind-smoke.sh` |
 | Release workflow (tag `v*`) | Added: linux/amd64 + linux/arm64 image on GHCR, build provenance attestation, SPDX SBOM, GitHub Release with changelog notes. Run for [`v0.1.0`](https://github.com/atomicman57/hookrelay/releases/tag/v0.1.0) | `.github/workflows/release.yml` |
+| Public sandbox | `RELAY_DEMO=on` serves `/` and delivers only to an in-process loopback receiver. Tenant API writes are refused | `internal/demo`, `npm start` |
 | Benchmarks (`make bench`) | Load generator + scenario runner; measured on one laptop against a real Postgres, raw results committed. See [Benchmarks](#benchmarks) | `bench/`, `scripts/bench.sh`, `bench/results/` |
 
 What has **not** happened: `terraform plan` and `terraform apply` have never been run, so
@@ -104,6 +105,24 @@ make down      # stops the stack and deletes its volume
 
 Kubernetes: `make kind-test` deploys the Kustomize manifests to a temporary kind cluster and runs
 the smoke test (needs kind, kubectl, curl and jq). See [deploy/k8s](deploy/k8s/README.md).
+
+## Public sandbox
+
+`RELAY_DEMO=on` is the mode for a shared, public process. It migrates on startup,
+serves a browser page at `/`, and delivers only to a mock receiver bound to
+`127.0.0.1` inside the same process. Endpoint registration and the rest of the
+tenant API return 403. Any endpoint that does not point at that receiver is
+disabled, and the sender refuses every other address, including cloud metadata
+and the public internet. `RELAY_ALLOW_INSECURE_TARGETS` is rejected.
+
+Rate, body size (8 KiB on the sandbox page), retry delay, concurrency and
+retention are capped. The page states the limits the process is actually using.
+Signing secrets are generated in the process and are not shown. With
+`RELAY_SECRETS_KEY` unset, the sealing key is random and lives only in memory;
+the sandbox endpoint is resealed on startup. `DATABASE_URL` (or
+`DATABASE_URL_UNPOOLED`) is used when `RELAY_DATABASE_URL` is unset.
+
+`npm start` forces this mode. `relay serve` without `RELAY_DEMO` is unchanged.
 
 ## Development
 

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
+	"strconv"
 	"syscall"
 )
 
@@ -96,6 +98,85 @@ func DialControl(allowPrivate bool) func(network, address string, c syscall.RawC
 		}
 		if Blocked(ap.Addr(), allowPrivate) {
 			return fmt.Errorf("%w: %s", ErrBlockedAddress, ap.Addr())
+		}
+		return nil
+	}
+}
+
+func alwaysBlockedAddr(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.Zone() != "" {
+		return true
+	}
+	for _, p := range alwaysBlocked {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func loopbackHost(host string) bool {
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.IsLoopback() && !alwaysBlockedAddr(ip)
+}
+
+// LoopbackURL reports whether raw is an absolute http(s) URL with an explicit
+// port whose host is a loopback IP. DNS names, metadata and other private
+// networks are false.
+func LoopbackURL(raw string) bool { return len(loopbackAllowlist(raw)) == 1 }
+
+// loopbackAllowlist parses raw as an absolute URL and returns its host:port
+// when that host is a loopback IP. Anything else, including public names,
+// private networks and cloud metadata, yields an empty list (dial nothing).
+func loopbackAllowlist(raw string) []netip.AddrPort {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return nil
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	if err != nil {
+		return nil
+	}
+	ip = ip.Unmap()
+	if !ip.IsLoopback() || alwaysBlockedAddr(ip) {
+		return nil
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil || port <= 0 || port > 65535 {
+		return nil
+	}
+	return []netip.AddrPort{netip.AddrPortFrom(ip, uint16(port))}
+}
+
+// DialControlLoopback allows only the exact loopback address:port values in
+// allowed. Metadata, other loopback ports, private networks and the public
+// internet are refused. An empty list refuses every dial. Entries that are
+// not loopback are ignored, so a bad allow-list cannot be widened by mistake.
+func DialControlLoopback(allowed []netip.AddrPort) func(network, address string, c syscall.RawConn) error {
+	exact := make(map[netip.AddrPort]struct{}, len(allowed))
+	for _, ap := range allowed {
+		ip := ap.Addr().Unmap()
+		if !ip.IsValid() || ip.Zone() != "" || !ip.IsLoopback() || alwaysBlockedAddr(ip) || ap.Port() == 0 {
+			continue
+		}
+		exact[netip.AddrPortFrom(ip, ap.Port())] = struct{}{}
+	}
+	return func(network, address string, _ syscall.RawConn) error {
+		ap, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return fmt.Errorf("%w: %s", ErrBlockedAddress, address)
+		}
+		ip := ap.Addr().Unmap()
+		if alwaysBlockedAddr(ip) || !ip.IsLoopback() {
+			return fmt.Errorf("%w: %s", ErrBlockedAddress, ip)
+		}
+		if _, ok := exact[netip.AddrPortFrom(ip, ap.Port())]; !ok {
+			return fmt.Errorf("%w: %s", ErrBlockedAddress, ap)
 		}
 		return nil
 	}

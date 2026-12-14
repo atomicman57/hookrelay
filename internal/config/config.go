@@ -4,6 +4,7 @@ package config
 
 import (
 	"cmp"
+	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -50,7 +51,9 @@ type Config struct {
 	DisableAfter           time.Duration // RELAY_DISABLE_AFTER: auto-disable endpoints failing this long
 
 	SecretsKey           []byte // RELAY_SECRETS_KEY: base64, 32 bytes (AES-256-GCM), redacted
+	SecretsKeyEphemeral  bool   // demo mode generated a process-local key; not an env var
 	AllowInsecureTargets bool   // RELAY_ALLOW_INSECURE_TARGETS: allow http:// and private IPs (local dev only)
+	Demo                 bool   // RELAY_DEMO: public sandbox, deliveries only to the built-in receiver
 	RateLimitRPS         float64
 	RateLimitBurst       int
 	OTLPEndpoint         string // OTEL_EXPORTER_OTLP_ENDPOINT (empty = tracing without export)
@@ -82,7 +85,7 @@ func Load(lookup LookupFunc) (Config, error) {
 	host, _ := os.Hostname()
 	p := parser{get: get}
 	c := Config{
-		DatabaseURL:            get("RELAY_DATABASE_URL"),
+		DatabaseURL:            cmp.Or(get("RELAY_DATABASE_URL"), get("DATABASE_URL_UNPOOLED"), get("DATABASE_URL")),
 		HTTPAddr:               cmp.Or(get("RELAY_HTTP_ADDR"), ":8080"),
 		Roles:                  cmp.Or(get("RELAY_ROLES"), "api,worker"),
 		WorkerID:               cmp.Or(get("RELAY_WORKER_ID"), fmt.Sprintf("%s-%d", cmp.Or(host, "relay"), os.Getpid())),
@@ -102,6 +105,7 @@ func Load(lookup LookupFunc) (Config, error) {
 		DisableAfter:           p.dur("RELAY_DISABLE_AFTER", 5*24*time.Hour),
 		SecretsKey:             p.key("RELAY_SECRETS_KEY"),
 		AllowInsecureTargets:   p.onOff("RELAY_ALLOW_INSECURE_TARGETS", false),
+		Demo:                   p.onOff("RELAY_DEMO", false),
 		RateLimitRPS:           p.float("RELAY_RATE_LIMIT_RPS", 50),
 		RateLimitBurst:         p.int("RELAY_RATE_LIMIT_BURST", 100),
 		OTLPEndpoint:           get("OTEL_EXPORTER_OTLP_ENDPOINT"),
@@ -174,6 +178,7 @@ func (c Config) Redacted() []any {
 		"retain_succeeded", c.RetainSucceed.String(), "retain_dead", c.RetainDead.String(),
 		"retry_schedule", strings.Join(sched, ","), "retry_after_cap", c.RetryAfterCap.String(),
 		"disable_after", c.DisableAfter.String(), "secrets_key", key,
+		"secrets_key_ephemeral", c.SecretsKeyEphemeral, "demo", c.Demo,
 		"allow_insecure_targets", c.AllowInsecureTargets, "rate_limit_rps", c.RateLimitRPS,
 		"rate_limit_burst", c.RateLimitBurst, "otlp_endpoint", c.OTLPEndpoint,
 	}
@@ -274,6 +279,96 @@ func (p *parser) schedule(k string) []time.Duration {
 		out = append(out, d)
 	}
 	return out
+}
+
+// ApplyDemoGuards tightens a RELAY_DEMO process so it can be left on the
+// public internet. It refuses AllowInsecureTargets, generates a process-local
+// sealing key when RELAY_SECRETS_KEY is unset, forces the api and worker roles,
+// and caps rate, body-independent retry delay, retention and concurrency.
+// Explicit env values are kept when they are already inside those caps.
+func (c *Config) ApplyDemoGuards(lookup LookupFunc) error {
+	if !c.Demo {
+		return nil
+	}
+	if c.AllowInsecureTargets {
+		return errors.New("RELAY_DEMO cannot be combined with RELAY_ALLOW_INSECURE_TARGETS")
+	}
+	get := func(k string) string {
+		if lookup == nil {
+			return ""
+		}
+		v, _ := lookup(k)
+		return strings.TrimSpace(v)
+	}
+	if len(c.SecretsKey) != 32 {
+		key := make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			return fmt.Errorf("demo sealing key: %w", err)
+		}
+		c.SecretsKey = key
+		c.SecretsKeyEphemeral = true
+	}
+	c.Roles = "api,worker"
+	if get("RELAY_RATE_LIMIT_RPS") == "" {
+		c.RateLimitRPS = 2
+	}
+	if get("RELAY_RATE_LIMIT_BURST") == "" {
+		c.RateLimitBurst = 8
+	}
+	if c.RateLimitRPS > 5 {
+		c.RateLimitRPS = 5
+	}
+	if c.RateLimitBurst > 20 {
+		c.RateLimitBurst = 20
+	}
+	if get("RELAY_RETRY_SCHEDULE") == "" {
+		c.RetrySchedule = []time.Duration{0, 3 * time.Second, 6 * time.Second, 12 * time.Second, 24 * time.Second}
+	}
+	if len(c.RetrySchedule) > 8 {
+		c.RetrySchedule = c.RetrySchedule[:8]
+	}
+	for i, d := range c.RetrySchedule {
+		if d > 2*time.Minute {
+			c.RetrySchedule[i] = 2 * time.Minute
+		}
+	}
+	if get("RELAY_RETAIN_SUCCEEDED") == "" {
+		c.RetainSucceed = 15 * time.Minute
+	}
+	if c.RetainSucceed > 24*time.Hour {
+		c.RetainSucceed = 24 * time.Hour
+	}
+	if get("RELAY_RETAIN_DEAD") == "" {
+		c.RetainDead = time.Hour
+	}
+	if c.RetainDead > 48*time.Hour {
+		c.RetainDead = 48 * time.Hour
+	}
+	if get("RELAY_CLEAN_EVERY") == "" {
+		c.CleanEvery = 30 * time.Second
+	}
+	if get("RELAY_RETRY_AFTER_CAP") == "" {
+		c.RetryAfterCap = 15 * time.Second
+	}
+	if c.RetryAfterCap > time.Minute {
+		c.RetryAfterCap = time.Minute
+	}
+	if get("RELAY_CONCURRENCY") == "" {
+		c.Concurrency = 4
+	}
+	if c.Concurrency > 8 {
+		c.Concurrency = 8
+	}
+	if get("RELAY_NOTIFY") == "" {
+		c.Notify = false
+	}
+	if get("RELAY_POLL_INTERVAL") == "" {
+		c.PollInterval = 200 * time.Millisecond
+	}
+	if c.AttemptTimeout > 10*time.Second {
+		c.AttemptTimeout = 10 * time.Second
+	}
+	return nil
 }
 
 func (p *parser) key(k string) []byte {

@@ -126,7 +126,7 @@ func TestPackageBoundaries(t *testing.T) {
 	const prefix = "github.com/atomicman57/hookrelay/internal/"
 	allowed := map[string]map[string]bool{
 		"engine": {"store": true}, "httpapi": {"store": true}, "webhook": {"engine": true},
-		"store": {}, "config": {}, "telemetry": {},
+		"store": {}, "config": {}, "telemetry": {}, "demo": {"store": true, "webhook": true},
 	}
 	for pkg, deps := range allowed {
 		files, err := filepath.Glob("../" + pkg + "/*.go")

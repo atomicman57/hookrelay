@@ -40,9 +40,19 @@ func addRoutes(mux *http.ServeMux, d Deps) {
 			continue
 		}
 		h := r.handler
-		if r.auth {
+		if r.auth && d.DemoLocked {
+			// Before authentication, so a leaked or guessed key still cannot
+			// register an endpoint or publish to an arbitrary URL.
+			h = demoLockedHandler()
+		} else if r.auth {
 			h = authenticate(d, h)
 		}
 		mux.Handle(r.pattern, h)
 	}
+}
+
+func demoLockedHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusForbidden, "demo_locked", "the public demo does not accept tenant API calls; the sandbox page only delivers to the built-in receiver")
+	})
 }
