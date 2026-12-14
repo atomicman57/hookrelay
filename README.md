@@ -72,6 +72,7 @@ enough to read in an afternoon. **If you need this in production tomorrow, use R
 | Terraform (ECS Fargate, RDS, Secrets Manager, ALB) | Checked in CI (`fmt`, `init -backend=false`, `validate`, `tflint` with the AWS ruleset, `trivy config`); **never planned or applied** | `infra/terraform` |
 | Kubernetes (Kustomize base + kind overlay) | Deployed to a throwaway kind cluster in CI on every PR: delivery smoke test and worker pod-kill with lease recovery, restricted Pod Security, NetworkPolicy. Never run on a real cluster | `deploy/k8s`, `scripts/kind-smoke.sh` |
 | Release workflow (tag `v*`) | Added: linux/amd64 + linux/arm64 image on GHCR, build provenance attestation, SPDX SBOM, GitHub Release with changelog notes. Run for [`v0.1.0`](https://github.com/atomicman57/hookrelay/releases/tag/v0.1.0) | `.github/workflows/release.yml` |
+| Public sandbox | `RELAY_DEMO=on` serves `/` and delivers only to an in-process loopback receiver. Tenant API writes are refused. The Render image bundles Postgres on 127.0.0.1 | `internal/demo`, `deploy/Dockerfile.demo` |
 | Benchmarks (`make bench`) | Load generator + scenario runner; measured on one laptop against a real Postgres, raw results committed. See [Benchmarks](#benchmarks) | `bench/`, `scripts/bench.sh`, `bench/results/` |
 
 What has **not** happened: `terraform plan` and `terraform apply` have never been run, so
@@ -121,6 +122,47 @@ make down      # stops the stack and deletes its volume
 
 Kubernetes: `make kind-test` deploys the Kustomize manifests to a temporary kind cluster and runs
 the smoke test (needs kind, kubectl, curl and jq). See [deploy/k8s](deploy/k8s/README.md).
+
+## Public sandbox
+
+The live sandbox is [https://hookrelay-6kqr.onrender.com](https://hookrelay-6kqr.onrender.com). It delivers only to a built-in receiver. The free instance may take about a minute to wake up.
+
+`RELAY_DEMO=on` is the mode for a shared, public process. It migrates on startup,
+serves a browser page at `/`, and delivers only to a mock receiver bound to
+`127.0.0.1` inside the same process. Endpoint registration and the rest of the
+tenant API return 403. Any endpoint that does not point at that receiver is
+disabled, and the sender refuses every other address, including cloud metadata
+and the public internet. `RELAY_ALLOW_INSECURE_TARGETS` is rejected.
+
+Rate, body size (8 KiB on the sandbox page), retry delay, concurrency and
+retention are capped. The page states the limits the process is actually using.
+Signing secrets are generated in the process and are not shown. With
+`RELAY_SECRETS_KEY` unset, the sealing key is random and lives only in memory;
+the sandbox endpoint is resealed on startup. In demo mode only, `DATABASE_URL` (or
+`DATABASE_URL_UNPOOLED`) is used when `RELAY_DATABASE_URL` is unset.
+
+The sandbox rate limiter uses the socket peer address and ignores forwarded headers.
+Behind Render’s proxy, visitors share one per-address bucket as well as the global
+limit. Receiver unique-ID statistics retain at most 2,000 recent IDs (arbitrary
+eviction); receipt history retains 256 requests. These are not lifetime counters.
+Demo mode returns 404 for `/metrics`; ordinary private deployments retain it.
+
+`npm start` forces this mode. `relay serve` without `RELAY_DEMO` is unchanged.
+
+The public demo image is [`deploy/Dockerfile.demo`](deploy/Dockerfile.demo). It is
+separate from the distroless production image ([`deploy/Dockerfile`](deploy/Dockerfile)).
+On start it creates an ephemeral Postgres data directory, listens on
+`127.0.0.1` only, generates a password that is not printed, points
+`RELAY_DATABASE_URL` at that database, and runs `relay serve` with
+`RELAY_DEMO=on`. `fsync` is off because the data dies with the container.
+`shared_buffers` is 16 MB and `max_connections` is 20, sized for a 512 MB
+instance. If `PORT` is set (Render's free web service sets `PORT=10000`), the
+relay binds `0.0.0.0:$PORT`; otherwise it binds `0.0.0.0:10000` unless
+`RELAY_HTTP_ADDR` is already set.
+
+On Render, set the service's Dockerfile to `deploy/Dockerfile.demo`, the health
+check path to `/healthz`, and do not set `RELAY_DATABASE_URL`. No managed
+Postgres instance is required.
 
 ## Development
 

@@ -20,6 +20,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/atomicman57/hookrelay/internal/config"
+	"github.com/atomicman57/hookrelay/internal/demo"
 	"github.com/atomicman57/hookrelay/internal/engine"
 	"github.com/atomicman57/hookrelay/internal/httpapi"
 	"github.com/atomicman57/hookrelay/internal/store"
@@ -74,6 +75,11 @@ func serveOn(ctx context.Context, args []string, listener net.Listener) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if cfg.Demo {
+		if err := cfg.ApplyDemoGuards(os.LookupEnv); err != nil {
+			return err
+		}
+	}
 	if err := cfg.ValidateServe(); err != nil {
 		return err
 	}
@@ -96,22 +102,54 @@ func serveOn(ctx context.Context, args []string, listener net.Listener) error {
 		return err
 	}
 	defer pool.Close()
+	if cfg.Demo {
+		if _, err := store.MigrateUp(ctx, pool); err != nil {
+			return fmt.Errorf("demo migrate: %w", err)
+		}
+	}
 	s := store.New(pool)
 	sealer, err := store.NewSealer(cfg.SecretsKey)
 	if err != nil {
 		return err
 	}
+	var sandbox *demo.Runtime
+	if cfg.Demo {
+		sandbox, err = demo.Start(ctx, demo.Options{
+			Store: s, Sealer: sealer, Log: log, Notify: cfg.Notify,
+			WriteRate: rate.Limit(cfg.RateLimitRPS), WriteBurst: cfg.RateLimitBurst,
+			Schedule: cfg.RetrySchedule, RateRPS: cfg.RateLimitRPS, RateBurst: cfg.RateLimitBurst,
+			RetainSucceeded: cfg.RetainSucceed,
+		})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = sandbox.Close(ctx) }()
+	}
 	reg, metrics := newRegistry(s)
 
 	var draining atomic.Bool
-	srv := &http.Server{Addr: cfg.HTTPAddr, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 32 << 10, Handler: httpapi.NewServer(httpapi.Deps{
+	handler := httpapi.NewServer(httpapi.Deps{
 		Store: s, Sealer: sealer, Log: log, Gatherer: reg, Draining: draining.Load, Notify: cfg.Notify,
 		AllowInsecureTargets: cfg.AllowInsecureTargets, RateLimit: rate.Limit(cfg.RateLimitRPS),
-		RateBurst: cfg.RateLimitBurst, OpsOnly: !cfg.HasRole("api"),
-	})}
+		RateBurst: cfg.RateLimitBurst, OpsOnly: !cfg.HasRole("api"), DemoLocked: cfg.Demo,
+	})
+	if sandbox != nil {
+		handler = sandbox.Wrap(handler)
+	}
+	srv := &http.Server{Addr: cfg.HTTPAddr, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 32 << 10, Handler: handler}
+	if cfg.Demo {
+		if listener == nil {
+			ln, lerr := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.HTTPAddr)
+			if lerr != nil {
+				return lerr
+			}
+			listener = ln
+		}
+		listener = capListener(listener, 64)
+	}
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
-		log.Info("http listening", "addr", cfg.HTTPAddr, "api", cfg.HasRole("api"))
+		log.Info("http listening", "addr", cfg.HTTPAddr, "api", cfg.HasRole("api"), "demo", cfg.Demo)
 		var serveErr error
 		if listener == nil {
 			serveErr = srv.ListenAndServe()
@@ -135,8 +173,13 @@ func serveOn(ctx context.Context, args []string, listener net.Listener) error {
 		return nil
 	})
 	if cfg.HasRole("worker") {
-		sender := webhook.NewSender(webhook.Options{Timeout: cfg.AttemptTimeout,
-			AllowInsecureTargets: cfg.AllowInsecureTargets, RetryAfterCap: cfg.RetryAfterCap, UserAgent: "hookrelay/" + version})
+		sendOpts := webhook.Options{Timeout: cfg.AttemptTimeout,
+			AllowInsecureTargets: cfg.AllowInsecureTargets, RetryAfterCap: cfg.RetryAfterCap, UserAgent: "hookrelay/" + version}
+		if sandbox != nil {
+			sendOpts.AllowInsecureTargets = false
+			sendOpts.AllowURL = sandbox.TargetURL()
+		}
+		sender := webhook.NewSender(sendOpts)
 		eng := engine.New(engineConfig(cfg), s, sender, sealer.Open, log, metrics)
 		g.Go(func() error { return runWorker(gctx, log, eng.Run) })
 	}

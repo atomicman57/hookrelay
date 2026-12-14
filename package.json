@@ -1,0 +1,11 @@
+{
+  "name": "hookrelay",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build-demo.mjs",
+    "start": "node scripts/start-demo.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

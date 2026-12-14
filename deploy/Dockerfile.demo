@@ -1,0 +1,33 @@
+# Public sandbox image for a small host (Render's free instance is 512 MB).
+# This is not the production image. deploy/Dockerfile stays distroless and
+# has no database. Postgres is started by demo-entrypoint.sh on 127.0.0.1
+# only, with a password generated at boot. The data directory is ephemeral.
+#
+# No BuildKit-only syntax: Render's Docker builder and a stock `docker build`
+# both run this file.
+#
+# Build from the repository root:
+#   docker build -f deploy/Dockerfile.demo -t hookrelay-demo .
+# On Render, set the Dockerfile path to deploy/Dockerfile.demo. Render sets
+# PORT (10000 on the free web service). Leave RELAY_DATABASE_URL unset.
+
+FROM golang:1.27.5 AS build
+WORKDIR /src
+ENV CGO_ENABLED=0 GOTOOLCHAIN=local
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+ARG VERSION=dev
+RUN go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/relay ./cmd/relay
+
+FROM postgres:17-alpine
+COPY --from=build /out/relay /usr/local/bin/relay
+COPY deploy/demo-entrypoint.sh /usr/local/bin/demo-entrypoint.sh
+RUN chmod 755 /usr/local/bin/relay /usr/local/bin/demo-entrypoint.sh \
+    && install -d -o postgres -g postgres /var/lib/postgresql/data
+ENV RELAY_DEMO=on \
+    RELAY_ALLOW_INSECURE_TARGETS=off \
+    PGDATA=/var/lib/postgresql/data
+EXPOSE 10000
+USER postgres
+ENTRYPOINT ["/usr/local/bin/demo-entrypoint.sh"]

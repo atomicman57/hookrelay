@@ -106,6 +106,73 @@ func TestRedacted(t *testing.T) {
 	}
 }
 
+func TestApplyDemoGuards(t *testing.T) {
+	base := map[string]string{"RELAY_DATABASE_URL": "postgres://db", "RELAY_DEMO": "on"}
+	c, err := Load(env(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ApplyDemoGuards(env(base)); err != nil {
+		t.Fatal(err)
+	}
+	if !c.Demo || !c.SecretsKeyEphemeral || len(c.SecretsKey) != 32 || c.AllowInsecureTargets {
+		t.Fatalf("demo config = %+v", c)
+	}
+	if c.RateLimitRPS != 2 || c.RateLimitBurst != 8 || c.Notify || c.Concurrency != 4 {
+		t.Fatalf("demo defaults = %+v", c)
+	}
+	if c.RetrySchedule[1] != 3*time.Second || c.AttemptTimeout != 10*time.Second {
+		t.Fatalf("schedule %v timeout %v", c.RetrySchedule, c.AttemptTimeout)
+	}
+	var zeros int
+	for _, b := range c.SecretsKey {
+		if b == 0 {
+			zeros++
+		}
+	}
+	if zeros == len(c.SecretsKey) {
+		t.Fatal("generated sealing key is all zeros")
+	}
+
+	hot := map[string]string{
+		"RELAY_DATABASE_URL": "postgres://db", "RELAY_DEMO": "on", "RELAY_SECRETS_KEY": testKey,
+		"RELAY_RATE_LIMIT_RPS": "100", "RELAY_RATE_LIMIT_BURST": "1000",
+		"RELAY_RETRY_SCHEDULE": "0s,24h", "RELAY_CONCURRENCY": "64", "RELAY_NOTIFY": "on",
+		"RELAY_ALLOW_INSECURE_TARGETS": "on",
+	}
+	c, err = Load(env(hot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ApplyDemoGuards(env(hot)); err == nil {
+		t.Fatal("demo accepted insecure targets")
+	}
+	hot["RELAY_ALLOW_INSECURE_TARGETS"] = "off"
+	c, err = Load(env(hot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ApplyDemoGuards(env(hot)); err != nil {
+		t.Fatal(err)
+	}
+	if c.SecretsKeyEphemeral || c.RateLimitRPS != 5 || c.RateLimitBurst != 20 || c.Concurrency != 8 || !c.Notify {
+		t.Fatalf("clamps = %+v", c)
+	}
+	if c.RetrySchedule[1] != 2*time.Minute {
+		t.Fatalf("schedule clamp = %v", c.RetrySchedule)
+	}
+	plain, err := Load(env(map[string]string{"RELAY_DATABASE_URL": "postgres://db", "RELAY_RATE_LIMIT_RPS": "40"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plain.ApplyDemoGuards(env(map[string]string{})); err != nil {
+		t.Fatal(err)
+	}
+	if plain.RateLimitRPS != 40 || plain.Demo {
+		t.Fatalf("non-demo config changed: %+v", plain)
+	}
+}
+
 func TestRejectNonFiniteRateAndInvalidRoles(t *testing.T) {
 	for _, value := range []string{"NaN", "Inf", "-Inf"} {
 		if _, err := Load(env(map[string]string{"RELAY_DATABASE_URL": "postgres://db", "RELAY_RATE_LIMIT_RPS": value})); err == nil {
@@ -120,6 +187,21 @@ func TestRejectNonFiniteRateAndInvalidRoles(t *testing.T) {
 	for _, key := range []string{"RELAY_RETAIN_SUCCEEDED", "RELAY_RETAIN_DEAD", "RELAY_DISABLE_AFTER"} {
 		if _, err := Load(env(map[string]string{"RELAY_DATABASE_URL": "postgres://db", key: "-1s"})); err == nil {
 			t.Errorf("accepted negative %s", key)
+		}
+	}
+}
+
+func TestDemoTypoAndDatabaseFallback(t *testing.T) {
+	if _, err := Load(env(map[string]string{"RELAY_DATABASE_URL": "postgres://db", "RELAY_DEMO": "onn"})); err == nil {
+		t.Fatal("demo typo accepted")
+	}
+	for _, key := range []string{"DATABASE_URL", "DATABASE_URL_UNPOOLED"} {
+		if _, err := Load(env(map[string]string{key: "postgres://db"})); err == nil {
+			t.Fatal("non-demo accepted fallback")
+		}
+		c, err := Load(env(map[string]string{key: "postgres://db", "RELAY_DEMO": "on"}))
+		if err != nil || c.DatabaseURL != "postgres://db" {
+			t.Fatalf("demo fallback: %v", err)
 		}
 	}
 }

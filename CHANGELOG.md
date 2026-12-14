@@ -9,6 +9,19 @@ this file into the GitHub Release notes.
 
 ## [Unreleased]
 
+### Added
+
+- Public sandbox (`RELAY_DEMO=on`). A browser page on `/` publishes a test event
+  and shows delivery attempts, retries and Standard Webhooks signature checks
+  against a receiver bound to loopback inside the process. The tenant API is
+  refused, other endpoints are disabled, and rate, body size, retry delay and
+  retention are capped. `RELAY_ALLOW_INSECURE_TARGETS` cannot be combined with
+  this mode. `npm start` runs it and accepts `DATABASE_URL` when
+  `RELAY_DATABASE_URL` is unset.
+- `deploy/Dockerfile.demo` runs that sandbox with an ephemeral Postgres bound
+  to `127.0.0.1` in the same container, so a small host does not need a managed
+  database. The production image (`deploy/Dockerfile`) is unchanged.
+
 ## [0.2.0] - 2026-12-12
 
 Fixes the three bottlenecks found by a live stress test of v0.1.0. Includes migration

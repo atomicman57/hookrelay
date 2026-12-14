@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HookRelay sandbox</title>
+  <style>
+    :root {
+      --paper: #f3efe6;
+      --ink: #1c1915;
+      --muted: #5e584e;
+      --line: #d9d2c5;
+      --card: #fffdf8;
+      --green: #0c4f40;
+      --bad: #8c2e2a;
+      --warn: #8a5a12;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font: 17px/1.5 Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+    }
+    header, main { max-width: 920px; margin: 0 auto; padding: 0 20px; }
+    header {
+      display: flex; justify-content: space-between; align-items: baseline;
+      padding-top: 28px; padding-bottom: 16px;
+      border-bottom: 1px solid var(--ink);
+    }
+    .mark { margin: 0; letter-spacing: 0.08em; text-transform: uppercase; font-size: 13px; }
+    a { color: var(--green); }
+    h1 { font-size: 34px; font-weight: normal; line-height: 1.15; margin: 28px 0 8px; }
+    .lede { margin-top: 0; max-width: 42em; }
+    h2 { font-size: 20px; font-weight: normal; margin: 28px 0 8px; }
+    #facts p, .note { margin: 0 0 8px; color: var(--muted); font-size: 15px; }
+    form, #result, #facts {
+      background: var(--card);
+      border: 1px solid var(--line);
+      padding: 16px 18px;
+      margin-top: 16px;
+    }
+    label { display: block; font-size: 14px; margin: 12px 0 4px; }
+    input, select, textarea {
+      width: 100%;
+      font: 14px/1.4 ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, monospace;
+      color: var(--ink);
+      background: var(--paper);
+      border: 1px solid var(--line);
+      padding: 8px;
+    }
+    textarea { min-height: 120px; resize: vertical; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    button {
+      font: 15px/1.2 Georgia, serif;
+      background: var(--green);
+      color: #f6f3ec;
+      border: 0;
+      padding: 10px 14px;
+      cursor: pointer;
+    }
+    button.secondary { background: transparent; color: var(--ink); border: 1px solid var(--ink); }
+    button:disabled { opacity: 0.55; cursor: wait; }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+      outline: 2px solid var(--green);
+      outline-offset: 2px;
+    }
+    #error { color: var(--bad); min-height: 1.2em; }
+    table { width: 100%; border-collapse: collapse; font: 13px/1.4 ui-monospace, Menlo, monospace; }
+    th, td { text-align: left; border-bottom: 1px solid var(--line); padding: 6px 8px 6px 0; vertical-align: top; }
+    pre {
+      white-space: pre-wrap;
+      word-break: break-all;
+      font: 13px/1.45 ui-monospace, Menlo, monospace;
+      background: var(--paper);
+      padding: 10px;
+      margin: 8px 0 0;
+    }
+    .ok { color: var(--green); }
+    .bad { color: var(--bad); }
+    .warn { color: var(--warn); }
+    footer { max-width: 920px; margin: 28px auto 40px; padding: 0 20px; color: var(--muted); font-size: 14px; }
+    @media (max-width: 640px) {
+      h1 { font-size: 28px; }
+      header { flex-direction: column; gap: 8px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <p class="mark">HookRelay</p>
+    <a href="https://github.com/atomicman57/hookrelay">Source on GitHub</a>
+  </header>
+  <main>
+    <h1>Public webhook sandbox</h1>
+    <p class="lede">Send one test event. This server signs it, posts it to a receiver that lives inside the same process, and shows each attempt. Nothing here is a production traffic figure.</p>
+    <section id="facts"><p>Loading what this process is configured to do…</p></section>
+    <form id="form">
+      <label for="event-type">Event type</label>
+      <input id="event-type" name="event_type" value="order.created" autocomplete="off" maxlength="64">
+      <label for="payload">JSON payload</label>
+      <textarea id="payload" name="payload" spellcheck="false">{
+  "id": "1001"
+}</textarea>
+      <label for="mode">Built-in receiver</label>
+      <select id="mode" name="mode">
+        <option value="ok">Succeed (HTTP 200)</option>
+        <option value="500">Fail (HTTP 500), then retry</option>
+        <option value="429">Too many requests (HTTP 429, Retry-After 2s)</option>
+        <option value="slow">Wait 1s, then succeed</option>
+      </select>
+      <div class="row">
+        <button type="submit" id="send">Send test event</button>
+        <button type="button" class="secondary" id="apply">Apply receiver mode</button>
+        <button type="button" class="secondary" id="reset">Reset circuit and succeed</button>
+      </div>
+      <p id="error" role="status"></p>
+    </form>
+    <section id="result" hidden>
+      <h2>This event</h2>
+      <p id="summary"></p>
+      <h2>Attempts</h2>
+      <div id="attempts"></div>
+      <h2>Signatures the receiver checked</h2>
+      <div id="signatures"></div>
+      <p><button type="button" class="secondary" id="retry" hidden>Retry dead delivery</button></p>
+    </section>
+  </main>
+  <footer>Counts on this page come from this process. They reset when the process restarts.</footer>
+  <noscript><p>This page needs JavaScript to send an event. The source is on GitHub.</p></noscript>
+  <script>
+    const facts = document.getElementById('facts');
+    const errorEl = document.getElementById('error');
+    const result = document.getElementById('result');
+    const summary = document.getElementById('summary');
+    const attemptsEl = document.getElementById('attempts');
+    const signaturesEl = document.getElementById('signatures');
+    const retryBtn = document.getElementById('retry');
+    const modeEl = document.getElementById('mode');
+    let pollTimer = 0;
+    let current = null;
+
+    function textLine(parent, value, className) {
+      const p = document.createElement('p');
+      if (className) p.className = className;
+      p.textContent = value;
+      parent.appendChild(p);
+    }
+
+    async function api(path, body) {
+      const opts = { headers: { 'Accept': 'application/json' } };
+      if (body !== undefined) {
+        opts.method = 'POST';
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(path, opts);
+      const raw = await res.text();
+      let data = null;
+      if (raw) {
+        try { data = JSON.parse(raw); } catch (e) { data = null; }
+      }
+      if (!res.ok) {
+        const msg = data && data.error && data.error.message ? data.error.message : ('HTTP ' + res.status);
+        throw new Error(msg);
+      }
+      return data;
+    }
+
+    function receiverBody() {
+      const mode = modeEl.value;
+      if (mode === '429') return { mode: '429', retry_after: '2' };
+      if (mode === 'slow') return { mode: 'slow', delay: '1s' };
+      return { mode: mode };
+    }
+
+    function renderStatus(s) {
+      facts.replaceChildren();
+      (s.notes || []).forEach(function (line) { textLine(facts, line, 'note'); });
+      const lim = s.limits || {};
+      textLine(facts, 'Body limit: ' + lim.max_body_bytes + ' bytes. Stored events capped at ' + lim.max_messages + '.');
+      textLine(facts, 'Shared write limit: ' + lim.rate_limit_rps + ' requests/second, burst ' + lim.rate_limit_burst + '.');
+      textLine(facts, 'Retry schedule: ' + ((lim.retry_schedule || []).join(', ') || 'not reported') + '. Succeeded events kept for ' + (lim.retain_succeeded || 'the server default') + '.');
+      const rec = s.receiver || {};
+      textLine(facts, 'Since this process started: ' + rec.received + ' received, ' + rec.rejected_signatures + ' rejected signatures, ' + rec.unique_webhook_ids + ' distinct webhook ids.');
+      const ep = s.endpoint || {};
+      let circuit = 'Circuit closed.';
+      if (ep.circuit_open_until) circuit = 'Circuit open until ' + ep.circuit_open_until + '.';
+      if (ep.disabled) circuit += ' Endpoint disabled.';
+      textLine(facts, 'Consecutive failures on the built-in endpoint: ' + ep.consecutive_failures + '. ' + circuit);
+    }
+
+    function cell(tr, value) {
+      const td = document.createElement('td');
+      td.textContent = value === undefined || value === null || value === '' ? '—' : String(value);
+      tr.appendChild(td);
+    }
+
+    function renderEvent(ev) {
+      current = ev;
+      result.hidden = false;
+      const d = (ev.deliveries && ev.deliveries[0]) || {};
+      summary.textContent = ev.event_type + ' · ' + ev.id + ' · delivery ' + (d.state || 'pending') + ' · attempt ' + (d.attempt === undefined ? 0 : d.attempt);
+      attemptsEl.replaceChildren();
+      (ev.deliveries || []).forEach(function (delivery) {
+        const table = document.createElement('table');
+        const head = document.createElement('tr');
+        ['attempt', 'HTTP', 'outcome', 'duration', 'error'].forEach(function (name) {
+          const th = document.createElement('th');
+          th.textContent = name;
+          head.appendChild(th);
+        });
+        table.appendChild(head);
+        (delivery.attempts || []).forEach(function (a) {
+          const tr = document.createElement('tr');
+          cell(tr, a.attempt);
+          cell(tr, a.status_code);
+          cell(tr, a.outcome);
+          cell(tr, a.duration_ms + ' ms');
+          cell(tr, a.error);
+          table.appendChild(tr);
+        });
+        if (!delivery.attempts || !delivery.attempts.length) {
+          const p = document.createElement('p');
+          p.textContent = 'No attempt recorded yet. State: ' + delivery.state + '.';
+          attemptsEl.appendChild(p);
+        }
+        attemptsEl.appendChild(table);
+      });
+      signaturesEl.replaceChildren();
+      if (!ev.signatures || !ev.signatures.length) {
+        textLine(signaturesEl, 'No signed request has reached the receiver yet.');
+      }
+      (ev.signatures || []).forEach(function (sig) {
+        const p = document.createElement('p');
+        p.className = sig.verified ? 'ok' : 'bad';
+        p.textContent = (sig.verified ? 'Verified' : 'Rejected') + ' · receiver returned HTTP ' + sig.status_returned;
+        const pre = document.createElement('pre');
+        pre.textContent = 'webhook-id: ' + sig.webhook_id + '\nwebhook-timestamp: ' + sig.webhook_timestamp + '\nwebhook-signature: ' + sig.webhook_signature;
+        signaturesEl.appendChild(p);
+        signaturesEl.appendChild(pre);
+      });
+      retryBtn.hidden = d.state !== 'dead';
+      retryBtn.dataset.id = d.id || '';
+      const terminal = d.state === 'succeeded' || d.state === 'dead' || d.state === 'cancelled';
+      return terminal;
+    }
+
+    async function refreshStatus() {
+      renderStatus(await api('/demo/status'));
+    }
+
+    function stopPoll() {
+      if (pollTimer) window.clearInterval(pollTimer);
+      pollTimer = 0;
+    }
+
+    function watch(id) {
+      stopPoll();
+      let ticks = 0;
+      pollTimer = window.setInterval(async function () {
+        ticks += 1;
+        try {
+          const ev = await api('/demo/events/' + id);
+          const done = renderEvent(ev);
+          try { await refreshStatus(); } catch (statusErr) { /* the next poll retries the counters */ }
+          if (done || ticks > 180) stopPoll();
+        } catch (err) {
+          errorEl.textContent = err.message;
+          stopPoll();
+        }
+      }, 1000);
+    }
+
+    document.getElementById('form').addEventListener('submit', async function (ev) {
+      ev.preventDefault();
+      errorEl.textContent = '';
+      const send = document.getElementById('send');
+      send.disabled = true;
+      try {
+        let payload;
+        try { payload = JSON.parse(document.getElementById('payload').value); }
+        catch (e) { throw new Error('Payload is not valid JSON'); }
+        await api('/demo/receiver', receiverBody());
+        const created = await api('/demo/events', {
+          event_type: document.getElementById('event-type').value.trim(),
+          payload: payload
+        });
+        renderEvent(created);
+        watch(created.id);
+        await refreshStatus();
+      } catch (err) {
+        errorEl.textContent = err.message;
+      } finally {
+        send.disabled = false;
+      }
+    });
+
+    document.getElementById('apply').addEventListener('click', async function () {
+      errorEl.textContent = '';
+      try {
+        renderStatus(await api('/demo/receiver', receiverBody()));
+      } catch (err) {
+        errorEl.textContent = err.message;
+      }
+    });
+
+    document.getElementById('reset').addEventListener('click', async function () {
+      errorEl.textContent = '';
+      modeEl.value = 'ok';
+      try {
+        renderStatus(await api('/demo/receiver', { mode: 'ok', reset_circuit: true }));
+      } catch (err) {
+        errorEl.textContent = err.message;
+      }
+    });
+
+    retryBtn.addEventListener('click', async function () {
+      errorEl.textContent = '';
+      if (!retryBtn.dataset.id) return;
+      try {
+        const ev = await api('/demo/deliveries/' + retryBtn.dataset.id + '/retry', {});
+        renderEvent(ev);
+        watch(ev.id);
+      } catch (err) {
+        errorEl.textContent = err.message;
+      }
+    });
+
+    refreshStatus().catch(function (err) { errorEl.textContent = err.message; });
+  </script>
+</body>
+</html>
