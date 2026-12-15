@@ -90,6 +90,13 @@ export async function prepareCachedGo(directory, expected) {
   }
 }
 
+/** ENOENT can mean either a missing archive or a missing extraction executable.
+ * Only copyfile's ENOENT is a cache miss; never delete/re-download for missing tar. */
+export function rejectMissingExtractor(error) {
+  if (error.code === 'ENOENT' && typeof error.syscall === 'string' && error.syscall.startsWith('spawn'))
+    throw new Error('tar is required to extract the Go toolchain', { cause: error });
+}
+
 async function ensureGo() {
   // A suitable system installation is preferred and never triggers a download.
   const system = goVersion('go');
@@ -105,7 +112,8 @@ async function ensureGo() {
   } catch (error) {
     // #19 caches may lack a manifest/archive, or have corrupt cached contents.
     // No extracted code was executed. Rebuild from a pinned download below.
-    if (error.code === 'ENOENT') console.log('no cached Go archive; downloading');
+    rejectMissingExtractor(error);
+    if (error.code === 'ENOENT' && error.syscall === 'copyfile') console.log('no cached Go archive; downloading');
     else console.warn(`cached Go toolchain rejected: ${error.message}`);
     rmSync(join(directory, 'go.tgz'), { force: true });
   }

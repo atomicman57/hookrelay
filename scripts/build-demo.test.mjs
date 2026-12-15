@@ -7,7 +7,7 @@ import { join, dirname } from 'node:path';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { prepareCachedGo } from './build-demo.mjs';
+import { prepareCachedGo, rejectMissingExtractor } from './build-demo.mjs';
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 async function fixture() {
   const dir = await mkdtemp(join(tmpdir(), 'go-cache-test-'));
@@ -80,5 +80,29 @@ test('a signal removes the unpacked toolchain and still terminates with that sig
       assert.equal(received, signal);
       await assert.rejects(access(root), /ENOENT/);
     }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('missing tar is not treated as a missing cached archive', async () => {
+  const { dir, expected } = await fixture();
+  const module = fileURLToPath(new URL('./build-demo.mjs', import.meta.url));
+  try {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { prepareCachedGo, rejectMissingExtractor } from ${JSON.stringify(module)};
+      try {
+        await prepareCachedGo(${JSON.stringify(dir)}, ${JSON.stringify(expected)});
+        assert.fail('missing tar must fail');
+      } catch (error) {
+        assert.equal(error.code, 'ENOENT');
+        assert.match(error.syscall, /^spawn/);
+        assert.throws(() => rejectMissingExtractor(error), /tar is required/);
+      }
+    `], { env: { ...process.env, PATH: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const [code] = await once(child, 'exit');
+    assert.equal(code, 0);
+    // The valid cache is still available after the prerequisite failure.
+    await access(join(dir, 'go.tgz'));
+    assert.doesNotThrow(() => rejectMissingExtractor({ code: 'ENOENT', syscall: 'copyfile' }));
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
