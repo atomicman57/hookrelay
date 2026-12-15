@@ -39,6 +39,23 @@ async function sha256(file) {
   return hash.digest('hex');
 }
 
+// Private toolchain snapshots (~250 MB) still on disk. A signal skips `finally`
+// blocks, so the signal handler below removes whatever is left.
+const scratch = new Set();
+
+/** On SIGINT/SIGTERM, delete unfinished snapshots, then re-raise the signal so
+ * the exit status still reports it. Signals that arrive while a synchronous
+ * child (tar, go build) runs are handled once it returns.
+ */
+export function cleanupOnSignal() {
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.once(signal, () => {
+      for (const directory of scratch) rmSync(directory, { recursive: true, force: true });
+      process.kill(process.pid, signal);
+    });
+  }
+}
+
 /** Never trust the writable extracted cache or its old self-authored manifest.
  * Snapshot the archive into a private random directory BEFORE hashing, then
  * extract and execute only that snapshot. Cache edits after verification cannot
@@ -48,7 +65,11 @@ export async function prepareCachedGo(directory, expected) {
   rmSync(join(directory, 'go'), { recursive: true, force: true });
   rmSync(join(directory, 'go.verified.json'), { force: true });
   const fresh = mkdtempSync(join(tmpdir(), 'hookrelay-go-'));
-  const cleanup = () => rmSync(fresh, { recursive: true, force: true });
+  scratch.add(fresh);
+  const cleanup = () => {
+    rmSync(fresh, { recursive: true, force: true });
+    scratch.delete(fresh);
+  };
   try {
     const archive = join(fresh, 'go.tgz');
     copyFileSync(join(directory, 'go.tgz'), archive);
@@ -76,9 +97,10 @@ async function ensureGo() {
   const directory = '.gotoolchain';
   try {
     return await prepareCachedGo(directory, expected);
-  } catch {
+  } catch (error) {
     // #19 caches may lack a manifest/archive, or have corrupt cached contents.
     // No extracted code was executed. Rebuild from a pinned download below.
+    console.warn(`cached Go toolchain rejected: ${error.message}`);
     rmSync(join(directory, 'go.tgz'), { force: true });
   }
   const url = `https://go.dev/dl/go${required}.${goos}-${goarch}.tar.gz`;
@@ -98,6 +120,7 @@ async function ensureGo() {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  cleanupOnSignal();
   const toolchain = await ensureGo();
   try {
     mkdirSync('bin', { recursive: true });

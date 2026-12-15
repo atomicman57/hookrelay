@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm, access } from 'node:fs/promises';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { prepareCachedGo } from './build-demo.mjs';
 const hash = (value) => createHash('sha256').update(value).digest('hex');
@@ -55,5 +57,28 @@ test('rejects tampered or missing archive before extraction or execution', async
     await assert.rejects(prepareCachedGo(dir, expected), /SHA-256 mismatch/);
     await rm(join(dir, 'go.tgz'));
     await assert.rejects(prepareCachedGo(dir, expected), /ENOENT/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+test('a signal removes the unpacked toolchain and still terminates with that signal', async () => {
+  const { dir, expected } = await fixture();
+  const module = fileURLToPath(new URL('./build-demo.mjs', import.meta.url));
+  try {
+    for (const signal of ['SIGINT', 'SIGTERM']) {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', `
+        import { cleanupOnSignal, prepareCachedGo } from ${JSON.stringify(module)};
+        cleanupOnSignal();
+        const prepared = await prepareCachedGo(${JSON.stringify(dir)}, ${JSON.stringify(expected)});
+        console.log(prepared.binary);
+        setInterval(() => {}, 1000);
+      `], { stdio: ['ignore', 'pipe', 'inherit'] });
+      const [line] = await once(child.stdout.setEncoding('utf8'), 'data');
+      const root = dirname(dirname(dirname(line.trim())));
+      await access(root);
+      child.kill(signal);
+      const [code, received] = await once(child, 'exit');
+      assert.equal(code, null);
+      assert.equal(received, signal);
+      await assert.rejects(access(root), /ENOENT/);
+    }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
