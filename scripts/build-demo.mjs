@@ -50,8 +50,11 @@ const scratch = new Set();
 export function cleanupOnSignal() {
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.once(signal, () => {
-      for (const directory of scratch) rmSync(directory, { recursive: true, force: true });
-      process.kill(process.pid, signal);
+      try {
+        for (const directory of scratch) rmSync(directory, { recursive: true, force: true });
+      } finally {
+        process.kill(process.pid, signal);
+      }
     });
   }
 }
@@ -65,6 +68,8 @@ export async function prepareCachedGo(directory, expected) {
   rmSync(join(directory, 'go'), { recursive: true, force: true });
   rmSync(join(directory, 'go.verified.json'), { force: true });
   const fresh = mkdtempSync(join(tmpdir(), 'hookrelay-go-'));
+  // Both calls are synchronous. JS signal handlers run on a later event-loop
+  // turn, so the directory is tracked before cleanupOnSignal can observe it.
   scratch.add(fresh);
   const cleanup = () => {
     rmSync(fresh, { recursive: true, force: true });
@@ -100,7 +105,8 @@ async function ensureGo() {
   } catch (error) {
     // #19 caches may lack a manifest/archive, or have corrupt cached contents.
     // No extracted code was executed. Rebuild from a pinned download below.
-    console.warn(`cached Go toolchain rejected: ${error.message}`);
+    if (error.code === 'ENOENT') console.log('no cached Go archive; downloading');
+    else console.warn(`cached Go toolchain rejected: ${error.message}`);
     rmSync(join(directory, 'go.tgz'), { force: true });
   }
   const url = `https://go.dev/dl/go${required}.${goos}-${goarch}.tar.gz`;
