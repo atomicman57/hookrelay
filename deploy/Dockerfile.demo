@@ -20,7 +20,7 @@ COPY . .
 ARG VERSION=dev
 RUN go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/relay ./cmd/relay
 
-FROM postgres:17-alpine
+FROM postgres:19-alpine
 COPY --from=build /out/relay /usr/local/bin/relay
 COPY deploy/demo-entrypoint.sh /usr/local/bin/demo-entrypoint.sh
 RUN chmod 755 /usr/local/bin/relay /usr/local/bin/demo-entrypoint.sh \
